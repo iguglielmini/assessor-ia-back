@@ -108,3 +108,18 @@ async def test_erro_de_dominio_generico_vira_400(container: Container, settings:
         res = await c.get("/generico")
     assert res.status_code == 400
     assert res.json() == {"code": "domain_error", "message": "Não foi possível concluir a ação.", "details": {"x": 1}}
+
+
+async def test_sessao_que_nao_existe_mais_apaga_o_cookie(client: httpx.AsyncClient) -> None:
+    """Banco recriado ou sessão revogada: a API recusa e manda o navegador apagar o cookie,
+    senão o proxy do front acha que há sessão e devolve a pessoa do login para o painel."""
+    client.cookies.set("assessoria_session", "token-de-um-banco-antigo")
+    res = await client.get("/conversations")
+    assert (res.status_code, res.json()["code"]) == (401, "unauthenticated")
+    set_cookie = res.headers.get("set-cookie", "")
+    assert set_cookie.startswith("assessoria_session=") and "Max-Age=0" in set_cookie and "Path=/" in set_cookie
+
+    # Sem cookie, o 401 não mexe em nada.
+    client.cookies.clear()
+    anonymous = await client.get("/auth/me")
+    assert anonymous.status_code == 401 and "set-cookie" not in anonymous.headers

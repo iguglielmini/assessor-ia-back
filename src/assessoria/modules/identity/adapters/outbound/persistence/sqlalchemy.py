@@ -84,6 +84,13 @@ class SqlCompanyRepository:
     async def add(self, company: Company) -> None:
         self._db.add(CompanyRow(id=company.id, name=company.name, segment=company.segment, timezone=company.timezone))
 
+    async def save(self, company: Company) -> None:
+        await self._db.execute(
+            update(CompanyRow)
+            .where(CompanyRow.id == company.id)
+            .values(name=company.name, segment=company.segment, timezone=company.timezone)
+        )
+
 
 class SqlSessionRepository:
     def __init__(self, db: AsyncSession) -> None:

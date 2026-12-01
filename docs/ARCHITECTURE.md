@@ -101,6 +101,8 @@ container.py      ──►  todos (é o único que conhece as duas pontas)
 | `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`, `POST /auth/password` | sessão e primeiro acesso |
 | `GET/POST /team/members`, `PATCH /team/members/{id}`, `POST /team/members/{id}/reset-password` | equipe |
 | `GET /team/assignees` | quem pode receber conversa transferida |
+| `PATCH /company` | renomear a empresa (Configurações, `company:manage`) |
+| `GET /chat-settings`, `PUT /chat-settings` | nome do assessor, link da política e a prévia do aviso de privacidade (Configurações) |
 | `GET /conversations?filter=all\|queue\|mine\|bot` | caixa de conversas (resumo) |
 | `GET /conversations/{id}` | conversa aberta, com as mensagens |
 | `POST /conversations/{id}/handoff`, `/take-over`, `/return-to-bot`, `/messages` | transbordo manual, assumir, devolver ao bot, responder |
@@ -292,6 +294,13 @@ contados no fuso da empresa, e cada indicador vem com o período anterior de mes
 `GET /channels` mostra Telegram e WhatsApp desconectados (com o número do Sandbox e a URL do webhook,
 `PUBLIC_API_URL` + `/webhooks/twilio/whatsapp`) e o chat interno ativo. `GET /channels/events`
 volta vazio. Só o administrador (`channels:manage`). Conectar é a próxima fatia.
+
+## Configurações
+
+Só o administrador (`company:manage`, permissão nova, espelhada em `src/lib/permissions.ts` do front).
+
+- **Empresa** (`identity/application/company.py`): renomear, de 2 a 80 caracteres, espaços repetidos removidos. O nome novo vale na sessão (`/auth/me`).
+- **Assessor** (`conversations/application/settings.py`): nome (2 a 40) e link da política de privacidade (opcional, `http(s)://`). Os dois entram no aviso de privacidade (`ChatSettings.privacy_notice`). Empresa que ainda não configurou o chat recebe um padrão ("Assessor", sem link, chave de widget nova) e é criada ao salvar. Salvar não muda a chave nem os sites do widget.
 
 ## Privacidade (LGPD)
 

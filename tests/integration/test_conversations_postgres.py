@@ -224,3 +224,23 @@ async def test_fluxo_completo_widget_e_caixa(db: Db) -> None:
     dump = await db.all("SELECT * FROM messages") + await db.all("SELECT * FROM contacts")
     assert "529.982.247-25" not in dump and "Ana Lima" not in dump and "3 dias" not in dump
     assert "conversation.viewed" in await db.all("SELECT action FROM audit_events")
+
+
+async def test_renomear_empresa_e_assessor(db: Db) -> None:
+    async with SqlUnitOfWork(db.sessions) as identity:
+        company = await identity.companies.get("c_aurora")
+        assert company is not None
+        await identity.companies.save(replace(company, name="Aurora Nordeste"))
+        await identity.commit()
+    async with db.uow() as uow:
+        settings = await uow.chat_settings.get("c_aurora")
+        assert settings is not None
+        await uow.chat_settings.save(replace(settings, assistant_name="Lia", privacy_policy_url=None))
+        await uow.commit()
+    async with SqlUnitOfWork(db.sessions) as identity:
+        renamed = await identity.companies.get("c_aurora")
+        assert renamed is not None and renamed.name == "Aurora Nordeste"
+    async with db.uow() as uow:
+        again = await uow.chat_settings.get("c_aurora")
+        assert again is not None and (again.assistant_name, again.privacy_policy_url) == ("Lia", None)
+        assert again.widget_key == "wk_aurora_demo"

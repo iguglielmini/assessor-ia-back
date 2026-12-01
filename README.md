@@ -13,6 +13,7 @@ make install     # dependências
 make db          # Postgres com pgvector em localhost:5432
 make migrate     # cria as tabelas
 make seed        # Aurora Calçados: pessoas, chat do site, conversas, agentes, bases e documentos
+                 # ou: make seed-vazio (só a empresa, o administrador, o chat do site e as chaves de IA do .env)
 make dev         # http://localhost:8000 (documentação em /docs)
 ```
 

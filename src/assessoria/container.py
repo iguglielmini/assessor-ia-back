@@ -38,9 +38,11 @@ from .modules.conversations.adapters.outbound.team_directory import IdentityTeam
 from .modules.conversations.application.customer_chat import CustomerChatService
 from .modules.conversations.application.inbox import InboxService
 from .modules.conversations.application.ports import AgentRuntime, ConversationUnitOfWorkFactory, MessageSender
+from .modules.conversations.application.settings import ChatSettingsService
 from .modules.identity.adapters.outbound.persistence.sqlalchemy import SqlUnitOfWork
 from .modules.identity.adapters.outbound.security import Argon2PasswordHasher, SecretTokenGenerator
 from .modules.identity.application.auth import AuthService
+from .modules.identity.application.company import CompanyService
 from .modules.identity.application.ports import PasswordHasher, TokenGenerator, UnitOfWorkFactory
 from .modules.identity.application.team import TeamService
 from .modules.knowledge.adapters.outbound.background import InProcessQueue
@@ -67,6 +69,8 @@ class Container:
     settings: Settings
     auth: AuthService
     team: TeamService
+    company: CompanyService
+    chat_settings: ChatSettingsService
     inbox: InboxService
     customer_chat: CustomerChatService
     ai: AiService
@@ -177,6 +181,8 @@ def build_container(
         settings=settings,
         auth=AuthService(uow, hasher, tokens, clock, settings.session_ttl),
         team=TeamService(uow, hasher, clock, releaser=inbox),
+        company=CompanyService(uow),
+        chat_settings=ChatSettingsService(conversations_uow),
         inbox=inbox,
         customer_chat=CustomerChatService(
             conversations_uow,

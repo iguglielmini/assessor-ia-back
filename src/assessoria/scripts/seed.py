@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
@@ -80,14 +81,20 @@ DEMO_USERS = (
 )
 
 
-async def seed(uow_factory: UnitOfWorkFactory, hasher: PasswordHasher) -> list[str]:
+#: Modo vazio: só o administrador, para montar bases, documentos e agentes do zero pelas telas.
+ONLY_ADMIN = DEMO_USERS[:1]
+
+
+async def seed(
+    uow_factory: UnitOfWorkFactory, hasher: PasswordHasher, users: tuple[DemoUser, ...] = DEMO_USERS
+) -> list[str]:
     """Devolve os e-mails criados nesta execução."""
     created: list[str] = []
     now = datetime.now(UTC)
     async with uow_factory() as uow:
         if await uow.companies.get(AURORA.id) is None:
             await uow.companies.add(AURORA)
-        for demo in DEMO_USERS:
+        for demo in users:
             if await uow.users.get_by_email(demo.email):
                 continue
             await uow.users.add(
@@ -232,6 +239,17 @@ def _demo_conversations(now: datetime) -> tuple[DemoConversation, ...]:
 
 
 _STAFF_NAMES = {d.id: d.name for d in DEMO_USERS}
+
+
+async def seed_chat_settings(uow_factory: ConversationUnitOfWorkFactory) -> bool:
+    """Só a configuração do chat do site (nome do assistente, link da política, chave e sites do widget),
+    sem conversas. Ainda não há tela para isso. Devolve se criou."""
+    async with uow_factory() as uow:
+        if await uow.chat_settings.get(AURORA.id) is not None:
+            return False
+        await uow.chat_settings.add(AURORA_CHAT)
+        await uow.commit()
+    return True
 
 
 async def seed_conversations(uow_factory: ConversationUnitOfWorkFactory, now: datetime | None = None) -> bool:
@@ -490,17 +508,25 @@ async def seed_knowledge(uow_factory: KnowledgeUnitOfWorkFactory, now: datetime 
     return True
 
 
-async def main() -> None:  # pragma: no cover - casca de linha de comando
+async def main(empty: bool = False) -> None:  # pragma: no cover - casca de linha de comando
+    """`--vazio`: só a empresa, o administrador, o chat do site e as chaves de IA do .env.
+    Sem isso: tudo o que a API simulada do front tem (pessoas, conversas, agentes, bases, documentos)."""
     settings = Settings()
     if settings.is_production:
         raise SystemExit("O seed de demonstração não roda em produção.")
     engine = make_engine(settings.database_url)
     factory = make_session_factory(engine)
-    created = await seed(lambda: SqlUnitOfWork(factory), Argon2PasswordHasher())
+    users = ONLY_ADMIN if empty else DEMO_USERS
+    created = await seed(lambda: SqlUnitOfWork(factory), Argon2PasswordHasher(), users)
     cipher, index = AesGcmFieldCipher(settings.cipher_key), HmacBlindIndex(settings.index_key)
-    chats = await seed_conversations(lambda: SqlConversationUnitOfWork(factory, cipher, index))
-    agents = await seed_agents(lambda: SqlAgentsUnitOfWork(factory))
-    knowledge = await seed_knowledge(lambda: SqlKnowledgeUnitOfWork(factory, cipher))
+    chat_uow = lambda: SqlConversationUnitOfWork(factory, cipher, index)  # noqa: E731
+    agents = knowledge = False
+    if empty:
+        chats = await seed_chat_settings(chat_uow)
+    else:
+        chats = await seed_conversations(chat_uow)
+        agents = await seed_agents(lambda: SqlAgentsUnitOfWork(factory))
+        knowledge = await seed_knowledge(lambda: SqlKnowledgeUnitOfWork(factory, cipher))
     # O .env não vai para o ambiente do processo sozinho: lê o arquivo e deixa a variável do shell valer mais.
     env = {**dotenv_values(".env"), **os.environ}
     env_keys = {
@@ -512,7 +538,11 @@ async def main() -> None:  # pragma: no cover - casca de linha de comando
     await engine.dispose()
     print(f"{len(created)} pessoa(s) criada(s)." if created else "Nada a criar: os dados de demonstração já existem.")
     if chats:
-        print("Chat da Aurora e conversas de demonstração criados (widget: wk_aurora_demo).")
+        print(
+            "Chat do site da Aurora criado (widget: wk_aurora_demo)."
+            if empty
+            else "Chat da Aurora e conversas de demonstração criados (widget: wk_aurora_demo)."
+        )
     if agents:
         print("Recepção e assistentes da Aurora criados (versão 1 no ar).")
     if knowledge:
@@ -522,4 +552,4 @@ async def main() -> None:  # pragma: no cover - casca de linha de comando
 
 
 if __name__ == "__main__":  # pragma: no cover
-    asyncio.run(main())
+    asyncio.run(main(empty="--vazio" in sys.argv[1:]))

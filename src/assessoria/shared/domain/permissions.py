@@ -20,6 +20,8 @@ class Permission(StrEnum):
     TEAM_MANAGE_ADMINS = "team:manage_admins"
     CHANNELS_MANAGE = "channels:manage"
     USAGE_VIEW = "usage:view"
+    #: Nome da empresa e do assessor (o que aparece para o cliente no aviso de privacidade).
+    COMPANY_MANAGE = "company:manage"
     AGENTS_MANAGE = "agents:manage"
     AGENTS_TEST = "agents:test"
     KNOWLEDGE_VIEW = "knowledge:view"

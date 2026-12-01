@@ -106,6 +106,9 @@ class _Companies:
     async def add(self, company: Company) -> None:
         self._d[company.id] = company
 
+    async def save(self, company: Company) -> None:
+        self._d[company.id] = company
+
 
 class _Sessions:
     def __init__(self, data: dict[str, Session]) -> None:
@@ -217,6 +220,9 @@ class _ChatSettings:
         return next((s for s in self._d.values() if s.widget_key == widget_key), None)
 
     async def add(self, settings: ChatSettings) -> None:
+        self._d[settings.company_id] = settings
+
+    async def save(self, settings: ChatSettings) -> None:
         self._d[settings.company_id] = settings
 
 

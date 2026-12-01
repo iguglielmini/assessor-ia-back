@@ -49,10 +49,15 @@ def _body(code: str, message: str, details: object = None) -> dict[str, object]:
     return body
 
 
-def install_error_handlers(app: FastAPI) -> None:
+def install_error_handlers(app: FastAPI, session_cookie: str | None = None) -> None:
     @app.exception_handler(DomainError)
-    async def domain_error(_: Request, exc: DomainError) -> JSONResponse:
-        return JSONResponse(_body(exc.code, exc.message, exc.details), status_code=_status_for(exc))
+    async def domain_error(request: Request, exc: DomainError) -> JSONResponse:
+        response = JSONResponse(_body(exc.code, exc.message, exc.details), status_code=_status_for(exc))
+        # Sessão recusada (vencida, revogada ou de um banco recriado): apaga o cookie. Sem isso, o
+        # proxy do front vê o cookie, acha que há sessão e devolve a pessoa do login para o painel.
+        if isinstance(exc, NotAuthenticated) and session_cookie and session_cookie in request.cookies:
+            response.delete_cookie(session_cookie, path="/")
+        return response
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:

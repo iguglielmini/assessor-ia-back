@@ -1,4 +1,4 @@
-.PHONY: install dev db migrate seed test test-all lint format typecheck check
+.PHONY: install dev db migrate seed seed-vazio test test-all lint format typecheck check
 
 install:        ## Instala as dependências (inclusive as de desenvolvimento)
 	uv sync
@@ -9,8 +9,11 @@ db:             ## Sobe o Postgres local (Docker)
 migrate:        ## Aplica as migrações
 	uv run alembic upgrade head
 
-seed:           ## Cria a Aurora e as pessoas de demonstração
+seed:           ## Cria a Aurora com tudo da demonstração (pessoas, conversas, agentes, documentos)
 	uv run python -m assessoria.scripts.seed
+
+seed-vazio:     ## Só a empresa, o administrador, o chat do site e as chaves de IA do .env
+	uv run python -m assessoria.scripts.seed --vazio
 
 dev:            ## API com recarga automática em http://localhost:8000 (docs em /docs)
 	uv run uvicorn assessoria.main:app --factory --reload --port 8000

@@ -83,6 +83,18 @@ class SqlChatSettingsRepository:
             )
         )
 
+    async def save(self, settings: ChatSettings) -> None:
+        await self._db.execute(
+            update(ChatSettingsRow)
+            .where(ChatSettingsRow.company_id == settings.company_id)
+            .values(
+                assistant_name=settings.assistant_name,
+                privacy_policy_url=settings.privacy_policy_url,
+                widget_key=settings.widget_key,
+                widget_origins=list(settings.widget_origins),
+            )
+        )
+
 
 def _settings(row: ChatSettingsRow) -> ChatSettings:
     return ChatSettings(

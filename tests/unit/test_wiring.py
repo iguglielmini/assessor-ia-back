@@ -48,3 +48,15 @@ async def test_seed_das_conversas_nao_duplica() -> None:
     assert await seed_conversations(lambda: MemoryConversationUnitOfWork(chats))
     assert not await seed_conversations(lambda: MemoryConversationUnitOfWork(chats))
     assert set(chats.conversations) == {"c_joao", "c_larissa", "c_rafael"}
+
+
+async def test_seed_vazio_so_cria_o_administrador_e_o_chat() -> None:
+    from assessoria.scripts.seed import ONLY_ADMIN, seed, seed_chat_settings
+    from tests.fakes import ConversationStore, MemoryConversationUnitOfWork, MemoryStore, MemoryUnitOfWork, PlainHasher
+
+    store, chats = MemoryStore(), ConversationStore()
+    assert await seed(lambda: MemoryUnitOfWork(store), PlainHasher(), ONLY_ADMIN) == ["italo.guglielmini@gmail.com"]
+    assert [u.role.value for u in store.users.values()] == ["admin"] and list(store.companies) == ["c_aurora"]
+    assert await seed_chat_settings(lambda: MemoryConversationUnitOfWork(chats)) is True
+    assert await seed_chat_settings(lambda: MemoryConversationUnitOfWork(chats)) is False  # idempotente
+    assert list(chats.chat_settings) == ["c_aurora"] and chats.conversations == {}

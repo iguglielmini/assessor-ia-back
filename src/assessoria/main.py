@@ -19,8 +19,8 @@ from .modules.agents.adapters.inbound.http import router as agents_router
 from .modules.ai.adapters.inbound.http import router as ai_router
 from .modules.channels.adapters.inbound.http import router as channels_router
 from .modules.conversations.adapters.inbound.http import router as conversations_router
-from .modules.conversations.adapters.inbound.http import widget_router
-from .modules.identity.adapters.inbound.http import auth_router, team_router
+from .modules.conversations.adapters.inbound.http import settings_router, widget_router
+from .modules.identity.adapters.inbound.http import auth_router, company_router, team_router
 from .modules.knowledge.adapters.inbound.http import router as knowledge_router
 from .modules.reports.adapters.inbound.http import router as reports_router
 from .shared.infrastructure.http.errors import install_error_handlers
@@ -47,7 +47,7 @@ def create_app(container: Container | None = None, settings: Settings | None = N
         openapi_url=None if settings.is_production else "/openapi.json",
     )
     app.state.container = app_container
-    install_error_handlers(app)
+    install_error_handlers(app, settings.session_cookie_name)
     # Segunda barreira (LGPD): nenhum log sai com CPF, telefone, e-mail ou cartão.
     install_log_redaction(app_container.redactor)
 
@@ -57,6 +57,8 @@ def create_app(container: Container | None = None, settings: Settings | None = N
 
     app.include_router(auth_router.router)
     app.include_router(team_router.router)
+    app.include_router(company_router.router)
+    app.include_router(settings_router.router)
     app.include_router(conversations_router.router)
     app.include_router(widget_router.router)
     app.include_router(ai_router.router)
