@@ -1,0 +1,27 @@
+# Ambiente local: Postgres com pgvector (para o Conhecimento) e a API.
+# Uso: docker compose up -d db  (e rode a API com "make dev"), ou docker compose up para tudo.
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: assessoria
+      POSTGRES_PASSWORD: assessoria
+      POSTGRES_DB: assessoria
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U assessoria"]
+      interval: 3s
+      retries: 20
+
+  api:
+    build: .
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgresql+asyncpg://assessoria:assessoria@db:5432/assessoria
+      ENVIRONMENT: development
+    ports: ["8000:8000"]
+
+volumes:
+  pgdata:

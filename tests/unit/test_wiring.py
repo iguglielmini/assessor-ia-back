@@ -1,0 +1,29 @@
+from assessoria.config import Settings
+from assessoria.container import build_container
+from assessoria.main import create_app
+from assessoria.models import metadata
+from assessoria.scripts.seed import DEMO_USERS, seed
+from tests.fakes import MemoryStore, MemoryUnitOfWork, PlainHasher
+
+
+def test_metadata_tem_as_tabelas_de_todos_os_modulos() -> None:
+    assert {"companies", "users", "sessions"} <= set(metadata.tables)
+
+
+async def test_ciclo_de_vida_fecha_a_engine() -> None:
+    settings = Settings(environment="test", database_url="postgresql+asyncpg://u:p@localhost:1/x")
+    container = build_container(settings)
+    assert container.engine is not None
+    app = create_app(container, settings)
+    async with app.router.lifespan_context(app):
+        pass  # ao sair, a engine é descartada sem abrir conexão
+
+
+async def test_seed_nao_duplica() -> None:
+    store = MemoryStore()
+    first = await seed(lambda: MemoryUnitOfWork(store), PlainHasher())
+    again = await seed(lambda: MemoryUnitOfWork(store), PlainHasher())
+    assert len(first) == len(DEMO_USERS)
+    assert again == []
+    assert store.users["u_diego"].must_change_password
+    assert not store.users["u_paula"].active
