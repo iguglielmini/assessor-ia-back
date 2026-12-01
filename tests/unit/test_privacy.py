@@ -6,6 +6,7 @@ import logging
 
 import pytest
 from pydantic import ValidationError
+from uvicorn.logging import AccessFormatter
 
 from assessoria.config import Settings
 from assessoria.shared.infrastructure.privacy.crypto import (
@@ -201,9 +202,21 @@ def test_filtro_de_log_limpa_mensagem_argumentos_e_excecao() -> None:
     assert record.exc_text is not None
     assert "99988" not in record.exc_text and "[TELEFONE_1]" in record.exc_text
 
-    broken = _record("dois %s %s", "um")
-    redact_record(broken, redactor)
-    assert broken.getMessage() == "dois %s %s"
+    numbers = _record("%d mensagens em %.1f s", 3, 1.5)
+    redact_record(numbers, redactor)
+    assert numbers.getMessage() == "3 mensagens em 1.5 s"  # números continuam números
+
+    named = _record("contato %(email)s", {"email": EMAIL})
+    redact_record(named, redactor)
+    assert named.getMessage() == "contato [EMAIL_1]"
+
+
+def test_filtro_nao_quebra_o_log_de_acesso_do_uvicorn() -> None:
+    """O uvicorn desempacota `record.args` em (cliente, método, caminho, versão, status)."""
+    record = _record('%s - "%s %s HTTP/%s" %d', "172.18.0.1:56906", "GET", f"/busca?email={EMAIL}", "1.1", 200)
+    redact_record(record, redactor)
+    line = AccessFormatter("%(client_addr)s %(request_line)s %(status_code)s", use_colors=False).format(record)
+    assert EMAIL not in line and "[EMAIL_1]" in line and "200" in line and "172.18.0.1:56906" in line
 
 
 def test_filtro_instalado_vale_para_qualquer_logger(caplog: pytest.LogCaptureFixture) -> None:

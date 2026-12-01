@@ -170,7 +170,9 @@ def _openai_kind(error: openai.APIError) -> str:
     if isinstance(error, openai.APIConnectionError):
         return "connection_error"
     if isinstance(error, openai.RateLimitError):
-        return "rate_limited"
+        # Sem crédito na conta também volta como 429; separa para não parecer excesso de requisições.
+        body = error.body if isinstance(error.body, dict) else {}
+        return "quota_exceeded" if body.get("type") == "insufficient_quota" else "rate_limited"
     if isinstance(error, openai.AuthenticationError | openai.PermissionDeniedError):
         return "auth_failed"
     return "provider_error"

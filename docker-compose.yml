@@ -18,7 +18,11 @@ services:
     build: .
     depends_on:
       db: { condition: service_healthy }
+    # As chaves de cifra (FIELD_CIPHER_KEY, BLIND_INDEX_KEY) e as de IA vêm do .env, como no "make dev".
+    # Sem elas, a API não abre o que já está cifrado no banco.
+    env_file: .env
     environment:
+      # Dentro do Docker, o banco é o serviço "db" (no .env, é localhost).
       DATABASE_URL: postgresql+asyncpg://assessoria:assessoria@db:5432/assessoria
       ENVIRONMENT: development
     ports: ["8000:8000"]

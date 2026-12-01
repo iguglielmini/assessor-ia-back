@@ -1,0 +1,44 @@
+# Decisões de arquitetura
+
+Cada arquivo registra **uma** decisão: o contexto, o que foi decidido, o que se ganha e o que se
+perde, e quando vale rever. O `docs/ARCHITECTURE.md` descreve **como** o sistema é; aqui fica
+**por que** ele é assim.
+
+Uma decisão não é apagada quando muda: ela ganha o estado "Substituída por NNNN" e uma nova decisão
+explica a mudança. Assim dá para entender o histórico.
+
+| Nº | Decisão | Estado |
+|---|---|---|
+| [0001](0001-hexagonal-por-modulo.md) | Arquitetura hexagonal por módulo, em fatias verticais | Aceita |
+| [0002](0002-sdks-oficiais-e-langgraph-sem-langchain.md) | SDKs oficiais dos provedores e LangGraph só para orquestrar, sem LangChain | Aceita |
+| [0003](0003-toda-chamada-de-modelo-pelo-gateway.md) | Toda chamada de modelo passa pelo `ModelGateway` | Aceita |
+| [0004](0004-rag-com-pgvector-no-postgres.md) | Busca nos documentos (RAG) com pgvector no próprio Postgres | Aceita |
+| [0005](0005-privacidade-por-padrao.md) | Privacidade por padrão: redigir antes do modelo e cifrar em repouso | Aceita |
+| [0006](0006-dado-pessoal-nos-documentos.md) | CPF e cartão sempre redigidos nos documentos; contato da empresa fica | Aceita |
+| [0007](0007-processamento-de-documentos-dentro-da-api.md) | Processamento de documentos em segundo plano dentro da API | Aceita |
+| [0008](0008-chaves-de-ia-por-empresa.md) | Chaves dos provedores de IA por empresa | Aceita |
+| [0009](0009-custo-em-reais-pela-ptax-do-dia.md) | Custo em reais pela PTAX de venda do dia | Aceita |
+| [0010](0010-modelos-padrao-e-catalogo.md) | Catálogo de modelos versionado e modelos padrão das etapas | Aceita |
+
+## Modelo para uma decisão nova
+
+Copie e numere em sequência (`0011-titulo-curto.md`):
+
+```markdown
+# NNNN. Título no infinitivo ou como afirmação
+
+- Estado: Proposta | Aceita | Substituída por NNNN
+- Data: AAAA-MM-DD
+
+## Contexto
+O problema e as forças em jogo (o que pesa a favor e contra).
+
+## Decisão
+O que foi decidido, em uma ou duas frases, e como fica no código.
+
+## Consequências
+O que se ganha e o que se perde, sem esconder o custo.
+
+## Quando rever
+O que mudaria a decisão.
+```

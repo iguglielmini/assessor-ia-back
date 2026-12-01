@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import traceback
+from collections.abc import Mapping
 from typing import Any
 
 from assessoria.shared.domain.privacy import PiiRedactor
@@ -32,13 +33,28 @@ def install_log_redaction(redactor: PiiRedactor) -> None:
     logging.setLogRecordFactory(factory)
 
 
+def _clean(value: object, redactor: PiiRedactor) -> object:
+    """Troca o argumento pelo texto redigido só se ele tinha dado pessoal; senão, mantém o original.
+
+    Assim números continuam números (`%d` funciona) e a estrutura dos argumentos não muda: o log de
+    acesso do uvicorn, por exemplo, desempacota `record.args` em (cliente, método, caminho, versão, status).
+    """
+    if value is None or isinstance(value, bool | int | float):
+        return value
+    text = str(value)
+    redacted = redactor.redact(text).text
+    return value if redacted == text else redacted
+
+
 def redact_record(record: logging.LogRecord, redactor: PiiRedactor) -> None:
-    try:
-        message = record.getMessage()
-    except (TypeError, ValueError):  # argumentos que não batem com o formato: guarda o texto cru
-        message = str(record.msg)
-    record.msg = redactor.redact(message).text
-    record.args = None
+    if isinstance(record.msg, str):
+        record.msg = redactor.redact(record.msg).text
+    else:
+        record.msg = _clean(record.msg, redactor)
+    if isinstance(record.args, tuple):
+        record.args = tuple(_clean(a, redactor) for a in record.args)
+    elif isinstance(record.args, Mapping):
+        record.args = {k: _clean(v, redactor) for k, v in record.args.items()}
     if record.exc_info and record.exc_info[1] is not None:
         # Mensagens de exceção podem carregar o dado que causou o erro.
         record.exc_text = redactor.redact("".join(traceback.format_exception(*record.exc_info))).text.rstrip()

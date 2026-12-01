@@ -11,6 +11,7 @@ Este repositório é a API em **Python 3.13 + FastAPI**. O front (Next.js 16) fi
 ## Leia antes de mexer
 
 - `docs/ARCHITECTURE.md` (deste repo): arquitetura, direção das dependências, contratos, checklist de módulo novo.
+- `docs/decisoes/`: **por que** o sistema é assim (uma decisão por arquivo). Antes de propor algo que contrarie uma delas (por exemplo, usar LangChain ou chamar um provedor direto), leia a decisão e diga qual estaria mudando. Decisão nova ou mudada vira um arquivo novo ali.
 - `../assessoria-ia-front/docs/ARCHITECTURE.md`: os contratos de cada tela.
 - `../assessoria-ia-front/src/lib/api/mock/`: a API simulada. **É a especificação viva do contrato.** Rotas, formatos, códigos de erro e regras que a API real precisa reproduzir estão ali. Os tipos e schemas zod ficam em `../assessoria-ia-front/src/features/<feature>/types.ts`.
 - `../assessoria-ia-front/src/lib/permissions.ts` espelha `src/assessoria/shared/domain/permissions.py`. Mudou um, muda o outro.
@@ -108,4 +109,4 @@ tire dele qualquer import da aplicação.
 - Textos para o usuário (mensagens de erro, avisos) em português simples, como as telas do front.
 - Antes de implementar uma fatia, apresente um plano curto (tabelas, rotas, portas, testes) e espere aprovação.
 - Não faça commit nem push sem pedido explícito. Nunca commite `.env`.
-- Ao terminar, atualize `docs/ARCHITECTURE.md` (rotas atendidas, regras novas, pendências).
+- Ao terminar, atualize `docs/ARCHITECTURE.md` (rotas atendidas, regras novas, pendências) e registre em `docs/decisoes/` as decisões tomadas na fatia.

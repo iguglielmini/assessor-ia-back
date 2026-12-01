@@ -310,3 +310,14 @@ async def test_embeddings_em_lotes() -> None:
     with pytest.raises(ProviderFailure) as unsupported:
         await AnthropicProvider(_anthropic(Recorder())).embed("k", "claude-opus-5-5", ["a"], 5)
     assert unsupported.value.kind == "not_supported"
+
+
+async def test_openai_sem_credito_nao_parece_excesso_de_requisicoes() -> None:
+    error = openai.RateLimitError(
+        "sem crédito",
+        response=httpx2.Response(429, request=REQ),
+        body={"code": "credit_balance_exhausted", "type": "insufficient_quota"},
+    )
+    with pytest.raises(ProviderFailure) as failure:
+        await OpenAIProvider(_openai(Recorder(error))).generate("k", "gpt-6.2-sol", CHAT, 5)
+    assert failure.value.kind == "quota_exceeded"

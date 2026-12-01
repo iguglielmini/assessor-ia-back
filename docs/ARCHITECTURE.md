@@ -12,6 +12,10 @@ Com portas e adaptadores, trocar o Gemini pelo Claude numa etapa, ou o Twilio Sa
 número próprio, é um adaptador novo, sem mexer nas regras. E as regras ficam testáveis em memória,
 sem banco nem rede.
 
+O porquê de cada escolha importante (hexagonal, LangGraph sem LangChain, gateway de modelos, pgvector,
+privacidade, processamento de documentos, chaves, cotação, modelos padrão) está em
+[`docs/decisoes/`](decisoes/README.md), uma decisão por arquivo.
+
 Para não virar burocracia numa dupla, três limites:
 
 - **Por módulo, não em camadas globais.** Tudo de Equipe fica em `modules/identity`, perto do que muda junto.
