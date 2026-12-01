@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import math
 import re
 import unicodedata
 from collections.abc import Callable, Sequence
@@ -14,7 +16,13 @@ from types import TracebackType
 from typing import Self
 
 from assessoria.modules.agents.domain.models import AgentRun, Publication, RouterConfig, Specialist
-from assessoria.modules.ai.application.ports import ConversationCounts, KeyRejected, ProviderFailure, RateUnavailable
+from assessoria.modules.ai.application.ports import (
+    ConversationCounts,
+    EmbedResult,
+    KeyRejected,
+    ProviderFailure,
+    RateUnavailable,
+)
 from assessoria.modules.ai.domain.models import Budget, ExchangeRate, LlmUsage, ProviderId, ProviderKey, StageConfig
 from assessoria.modules.conversations.application.ports import AgentInput, AgentReply, InboxQuery
 from assessoria.modules.conversations.domain.models import (
@@ -29,7 +37,35 @@ from assessoria.modules.conversations.domain.models import (
     WidgetSession,
 )
 from assessoria.modules.identity.domain.models import Company, Session, User
-from assessoria.shared.domain.llm import CallContext, LlmRequest, LlmResult, ModelUnavailable, Stage
+from assessoria.modules.knowledge.application.ports import Page, SearchQuery, StoredFile, UnreadableDocument
+from assessoria.modules.knowledge.domain.models import (
+    EMBEDDING_DIMENSIONS,
+    Chunk,
+    Document,
+    DocumentStatus,
+    FileType,
+    KnowledgeBase,
+    Passage,
+    ProcessingStage,
+)
+from assessoria.modules.reports.application.ports import (
+    ConversationFact,
+    DocumentRef,
+    HandoffFact,
+    OpenConversation,
+    PublishedAgent,
+    Question,
+    RunFact,
+)
+from assessoria.shared.domain.llm import (
+    CallContext,
+    Embeddings,
+    LlmImage,
+    LlmRequest,
+    LlmResult,
+    ModelUnavailable,
+    Stage,
+)
 from assessoria.shared.domain.privacy import AuditAction, AuditEvent
 
 
@@ -287,6 +323,12 @@ class _Handoffs:
     async def add(self, handoff: Handoff) -> None:
         self._d[handoff.id] = handoff
 
+    async def mark_taken(self, conversation_id: str, at: datetime) -> None:
+        pending = [h for h in self._d.values() if h.conversation_id == conversation_id and h.taken_at is None]
+        if pending:
+            latest = max(pending, key=lambda h: h.at)
+            self._d[latest.id] = replace(latest, taken_at=at)
+
 
 class MemoryConversationUnitOfWork:
     """Como o `MemoryUnitOfWork`: grava numa cópia e só publica no commit."""
@@ -480,6 +522,7 @@ class FakeProvider:
     def __init__(self, respond: Responder = echo) -> None:
         self.respond = respond
         self.calls: list[tuple[str, LlmRequest]] = []
+        self.embedded: list[str] = []
         #: Modelo → código de erro que ele deve levantar.
         self.failing: dict[str, str] = {}
         self.rejected_keys: set[str] = set()
@@ -492,6 +535,12 @@ class FakeProvider:
             raise ProviderFailure(self.failing[model_id])
         return self.respond(model_id, request)
 
+    async def embed(self, key: str, model_id: str, texts: Sequence[str], time_limit: float) -> EmbedResult:
+        self.embedded.extend(texts)
+        if model_id in self.failing:
+            raise ProviderFailure(self.failing[model_id])
+        return EmbedResult(tuple(fake_vector(t) for t in texts), sum(len(t) for t in texts) // 4)
+
     async def check_key(self, key: str) -> None:
         self.checked.append(key)
         if key in self.rejected_keys:
@@ -500,7 +549,8 @@ class FakeProvider:
             raise ProviderFailure("connection_error")
 
     def everything_received(self) -> str:
-        return "\n".join(text for _, r in self.calls for text in (r.system, *(m.text for m in r.messages)))
+        sent = [text for _, r in self.calls for text in (r.system, *(m.text for m in r.messages))]
+        return "\n".join([*sent, *self.embedded])
 
 
 class FixedRate:
@@ -670,7 +720,14 @@ def _plain(text: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c))
 
 
+OCR_TEXT = "Vitrine Aurora: Sandália Brisa por R$ 189,90 e Bota Serra por R$ 459,90."
+
+
 def brain(model_id: str, request: LlmRequest) -> LlmResult:
+    if request.schema is None:  # leitura de imagem (OCR)
+        images = request.messages[-1].images
+        legible = bool(images) and b"vazia" not in images[0].data
+        return LlmResult(OCR_TEXT if legible else "", input_tokens=800, output_tokens=30)
     text = _plain(request.messages[-1].text)
     properties = (request.schema or {}).get("properties", {})
     if "intents" in properties:
@@ -683,6 +740,13 @@ def brain(model_id: str, request: LlmRequest) -> LlmResult:
         data: dict[str, object] = {"intents": intents, "customerWantsHuman": bool(_PERSON.search(text))}
     else:
         answer = next((a for k, a in CANNED.items() if k in text), None)
+        sources: list[int] = []
+        lines = request.system.splitlines()
+        # Com trechos dos documentos, responde com a primeira frase do trecho mais próximo e o cita.
+        first = next((n for n, line in enumerate(lines) if line.startswith("[1] ")), None)
+        if answer is None and first is not None and first + 1 < len(lines):
+            answer = lines[first + 1].split(". ")[0].rstrip(".") + "."
+            sources = [1]
         markers = " ".join(re.findall(r"\[[A-Z]+_\d+\]", request.messages[-1].text))
         if answer and markers:
             answer = f"{answer} Anotei: {markers}."
@@ -690,6 +754,7 @@ def brain(model_id: str, request: LlmRequest) -> LlmResult:
             "answer": answer or "Vou confirmar com a equipe.",
             "answered": answer is not None,
             "needsHuman": "rastrear" in text,
+            "sources": sources,
         }
     return LlmResult(json.dumps(data, ensure_ascii=False), input_tokens=500, output_tokens=40, data=data)
 
@@ -700,6 +765,7 @@ class ScriptedModel:
     def __init__(self, respond: Responder = brain) -> None:
         self.respond = respond
         self.calls: list[tuple[CallContext, LlmRequest]] = []
+        self.embedded: list[str] = []
         self.unavailable: set[Stage] = set()
 
     async def generate(self, ctx: CallContext, request: LlmRequest) -> LlmResult:
@@ -708,8 +774,15 @@ class ScriptedModel:
             raise ModelUnavailable(ctx.stage.value)
         return self.respond("modelo", request)
 
+    async def embed(self, ctx: CallContext, texts: Sequence[str]) -> Embeddings:
+        self.embedded.extend(texts)
+        if ctx.stage in self.unavailable:
+            raise ModelUnavailable(ctx.stage.value)
+        return Embeddings(tuple(fake_vector(t) for t in texts), "fake-embedding")
+
     def everything_received(self) -> str:
-        return "\n".join(t for _, r in self.calls for t in (r.system, *(m.text for m in r.messages)))
+        sent = [t for _, r in self.calls for t in (r.system, *(m.text for m in r.messages))]
+        return "\n".join([*sent, *self.embedded])
 
 
 # ---------- agente por regra (testes de conversas) ----------
@@ -753,3 +826,241 @@ class RuleBasedAgent:
             handoff_reason=HandoffReason.NO_ANSWER,
             handoff_note="O assistente provisório não responde perguntas sobre a empresa.",
         )
+
+
+# ---------- conhecimento ----------
+
+
+def fake_vector(text: str) -> tuple[float, ...]:
+    """Vetor de 1536 posições pelas palavras do texto: textos com palavras em comum ficam próximos."""
+    vector = [0.0] * EMBEDDING_DIMENSIONS
+    for word in re.findall(r"[a-z0-9]{3,}", _plain(text)):
+        vector[int(hashlib.sha256(word.encode()).hexdigest(), 16) % EMBEDDING_DIMENSIONS] += 1.0
+    if not any(vector):
+        vector[0] = 1.0
+    return tuple(vector)
+
+
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return dot / norm if norm else 0.0
+
+
+@dataclass
+class KnowledgeStore:
+    bases: dict[str, KnowledgeBase] = field(default_factory=dict)
+    documents: dict[str, Document] = field(default_factory=dict)
+    files: dict[str, StoredFile] = field(default_factory=dict)
+    chunks: dict[str, list[Chunk]] = field(default_factory=dict)
+
+    def copy(self) -> KnowledgeStore:
+        return KnowledgeStore(dict(self.bases), dict(self.documents), dict(self.files), dict(self.chunks))
+
+
+class _Bases:
+    def __init__(self, d: dict[str, KnowledgeBase]) -> None:
+        self._d = d
+
+    async def list(self, company_id: str) -> Sequence[KnowledgeBase]:
+        mine = [b for b in self._d.values() if b.company_id == company_id]
+        return sorted(mine, key=lambda b: (b.created_at, b.id))
+
+    async def get(self, base_id: str) -> KnowledgeBase | None:
+        return self._d.get(base_id)
+
+    async def add(self, base: KnowledgeBase) -> None:
+        self._d[base.id] = base
+
+
+class _Documents:
+    def __init__(self, d: dict[str, Document]) -> None:
+        self._d = d
+
+    async def list(self, company_id: str, base_id: str | None = None) -> Sequence[Document]:
+        found = [d for d in self._d.values() if d.company_id == company_id and base_id in (None, d.base_id)]
+        return sorted(found, key=lambda d: d.updated_at, reverse=True)
+
+    async def get(self, document_id: str) -> Document | None:
+        return self._d.get(document_id)
+
+    async def add(self, document: Document) -> None:
+        self._d[document.id] = document
+
+    async def save(self, document: Document) -> None:
+        self._d[document.id] = document
+
+    async def last_version(self, base_id: str, title: str) -> int:
+        return max((d.version for d in self._d.values() if d.base_id == base_id and d.title == title), default=0)
+
+    async def unfinished(self) -> Sequence[Document]:
+        return [d for d in self._d.values() if d.processing]
+
+
+class _Files:
+    def __init__(self, d: dict[str, StoredFile]) -> None:
+        self._d = d
+
+    async def save(self, document_id: str, company_id: str, file: StoredFile) -> None:
+        self._d[document_id] = file
+
+    async def get(self, document_id: str) -> StoredFile | None:
+        return self._d.get(document_id)
+
+
+class _Chunks:
+    def __init__(self, store: KnowledgeStore) -> None:
+        self._store = store
+
+    async def replace(self, document_id: str, chunks: Sequence[Chunk]) -> None:
+        self._store.chunks[document_id] = list(chunks)
+
+    async def search(self, query: SearchQuery) -> Sequence[Passage]:
+        docs, bases = self._store.documents, self._store.bases
+
+        def current(d: Document) -> bool:
+            return not any(
+                o.base_id == d.base_id
+                and o.title == d.title
+                and o.version > d.version
+                and o.stage is ProcessingStage.DONE
+                and o.active
+                for o in docs.values()
+            )
+
+        hits: list[Passage] = []
+        for document_id, chunks in self._store.chunks.items():
+            d = docs.get(document_id)
+            if d is None or d.company_id != query.company_id or d.base_id not in query.base_ids:
+                continue
+            if bases[d.base_id].internal or d.status(query.now) is not DocumentStatus.READY or not current(d):
+                continue
+            for c in chunks:
+                if c.embedding_model == query.embedding_model:
+                    score = _cosine(c.embedding, query.vector)
+                    hits.append(Passage(d.id, d.title, bases[d.base_id].name, c.text, round(score, 4)))
+        return sorted(hits, key=lambda p: p.score, reverse=True)[: query.limit]
+
+
+class MemoryKnowledgeUnitOfWork:
+    def __init__(self, store: KnowledgeStore) -> None:
+        self._store = store
+
+    async def __aenter__(self) -> Self:
+        self._work = self._store.copy()
+        self.bases = _Bases(self._work.bases)
+        self.documents = _Documents(self._work.documents)
+        self.files = _Files(self._work.files)
+        self.chunks = _Chunks(self._work)
+        return self
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        return None
+
+    async def commit(self) -> None:
+        work = self._work.copy()
+        self._store.bases, self._store.documents = work.bases, work.documents
+        self._store.files, self._store.chunks = work.files, work.chunks
+
+
+class FakeReader:
+    """Leitor falso: o "arquivo" é texto; imagem vira página sem texto (precisa de OCR); `` separa páginas."""
+
+    def read(self, file_type: FileType, data: bytes) -> list[Page]:
+        text = data.decode("utf-8", errors="ignore")
+        if text.startswith("SENHA"):
+            raise UnreadableDocument("O PDF está protegido por senha.")
+        if file_type is FileType.IMAGE:
+            return [Page(None, LlmImage(data, "image/png"))]
+        return [Page(page) for page in text.split("\f")]
+
+
+# ---------- painel ----------
+
+
+class MemoryReportsReader:
+    """O Painel lendo os bancos em memória dos outros módulos, como o SQL lê as tabelas."""
+
+    def __init__(self, chats: ConversationStore, agents: AgentsStore, ai: AiStore, knowledge: KnowledgeStore) -> None:
+        self._chats = chats
+        self._agents = agents
+        self._ai = ai
+        self._knowledge = knowledge
+
+    async def conversations(self, company_id: str, start: datetime, end: datetime) -> Sequence[ConversationFact]:
+        handed = {h.conversation_id for h in self._chats.handoffs.values()}
+        return [
+            ConversationFact(c.id, c.channel.value, c.created_at, c.id in handed)
+            for c in self._chats.conversations.values()
+            if c.company_id == company_id and start <= c.created_at < end
+        ]
+
+    async def open_conversations(self, company_id: str) -> Sequence[OpenConversation]:
+        result = []
+        for c in self._chats.conversations.values():
+            if c.company_id != company_id or c.mode is Mode.CLOSED:
+                continue
+            times = [h.at for h in self._chats.handoffs.values() if h.conversation_id == c.id]
+            result.append(OpenConversation(c.mode.value, max(times, default=None)))
+        return result
+
+    async def handoffs(self, company_id: str, start: datetime, end: datetime) -> Sequence[HandoffFact]:
+        return [
+            HandoffFact(h.conversation_id, h.reason.value, h.origin.value, h.at, h.taken_at)
+            for h in self._chats.handoffs.values()
+            if h.company_id == company_id and start <= h.at < end
+        ]
+
+    async def runs(self, company_id: str, start: datetime, end: datetime) -> Sequence[RunFact]:
+        return [
+            RunFact(
+                r.conversation_id,
+                r.created_at,
+                r.latency_ms,
+                r.outcome.value == "answered",
+                r.error is not None,
+                tuple(i.agent_id for i in r.intents if i.selected),
+                r.cited_documents,
+            )
+            for r in self._agents.runs
+            if r.company_id == company_id and not r.is_test and start <= r.created_at < end
+        ]
+
+    async def tokens_by_agent(self, company_id: str, start: datetime, end: datetime) -> dict[str, int]:
+        totals: dict[str, int] = {}
+        for u in self._ai.usage:
+            if u.company_id == company_id and u.agent_id and start <= u.created_at < end:
+                totals[u.agent_id] = totals.get(u.agent_id, 0) + u.input_tokens + u.output_tokens
+        return totals
+
+    async def published_agents(self, company_id: str) -> tuple[int, Sequence[PublishedAgent]]:
+        mine = [p for p in self._agents.publications if p.company_id == company_id]
+        if not mine:
+            return 0, []
+        latest = max(mine, key=lambda p: p.version)
+        return latest.version, [PublishedAgent(s.id, s.draft.name) for s in latest.specialists if s.draft.active]
+
+    async def documents(self, ids: Sequence[str]) -> dict[str, DocumentRef]:
+        docs, bases = self._knowledge.documents, self._knowledge.bases
+        return {i: DocumentRef(docs[i].title, bases[docs[i].base_id].name) for i in ids if i in docs}
+
+    async def unanswered(self, company_id: str, start: datetime, end: datetime) -> Sequence[Question]:
+        questions = []
+        for h in self._chats.handoffs.values():
+            if h.company_id != company_id or h.origin.value != "auto" or h.reason.value != "no_answer":
+                continue
+            if not start <= h.at < end:
+                continue
+            asked = sorted(
+                (
+                    m
+                    for m in self._chats.messages.values()
+                    if m.conversation_id == h.conversation_id and m.author.value == "customer" and m.created_at <= h.at
+                ),
+                key=lambda m: m.created_at,
+            )
+            if asked:
+                questions.append(Question(asked[-1].text, h.at))
+        return questions

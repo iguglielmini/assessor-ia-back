@@ -7,6 +7,7 @@ Tudo o que entra aqui já passou pelo `PiiRedactor` (CLAUDE.md, LGPD, regra 2).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal, Protocol
@@ -29,9 +30,18 @@ class Effort(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class LlmImage:
+    """Imagem enviada junto com a mensagem (leitura de texto de foto ou de PDF escaneado)."""
+
+    data: bytes
+    media_type: str
+
+
+@dataclass(frozen=True, slots=True)
 class LlmMessage:
     role: Literal["user", "assistant"]
     text: str
+    images: tuple[LlmImage, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,9 +75,18 @@ class CallContext:
     agent_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Embeddings:
+    """Um vetor por texto, na mesma ordem, e o modelo que gerou (só se comparam vetores do mesmo modelo)."""
+
+    vectors: tuple[tuple[float, ...], ...]
+    model_id: str
+
+
 class ModelUnavailable(Exception):
     """Nenhum modelo da etapa respondeu (sem chave, provedor fora do ar, tempo esgotado)."""
 
 
 class LanguageModel(Protocol):
     async def generate(self, ctx: CallContext, request: LlmRequest) -> LlmResult: ...
+    async def embed(self, ctx: CallContext, texts: Sequence[str]) -> Embeddings: ...

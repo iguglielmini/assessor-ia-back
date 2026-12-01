@@ -21,7 +21,7 @@ from google.genai import types as genai_types
 from assessoria.modules.ai.adapters.outbound import providers
 from assessoria.modules.ai.adapters.outbound.providers import AnthropicProvider, GeminiProvider, OpenAIProvider
 from assessoria.modules.ai.application.ports import KeyRejected, ProviderFailure
-from assessoria.shared.domain.llm import Effort, LlmMessage, LlmRequest
+from assessoria.shared.domain.llm import Effort, LlmImage, LlmMessage, LlmRequest
 
 SCHEMA = {
     "type": "object",
@@ -246,3 +246,67 @@ async def test_gemini_valida_chave() -> None:
     for error in (genai_errors.ClientError(429, {}), genai_errors.ServerError(503, {})):
         with pytest.raises(ProviderFailure):
             await GeminiProvider(_gemini(Recorder(), Recorder(error))).check_key("k")
+
+
+# ---------- embeddings e imagens ----------
+
+IMAGE = LlmRequest("Transcreva.", (LlmMessage("user", "Leia", images=(LlmImage(b"\x89PNG", "image/png"),)),))
+
+
+async def test_imagem_vai_no_formato_de_cada_provedor() -> None:
+    claude = Recorder(_claude("texto lido"))
+    await AnthropicProvider(_anthropic(claude)).generate("k", "claude-opus-5-5", IMAGE, 5)
+    block = claude.kwargs["messages"][0]["content"][0]
+    assert block["type"] == "image" and block["source"]["media_type"] == "image/png"
+
+    gpt = Recorder(_gpt("texto lido"))
+    await OpenAIProvider(_openai(gpt)).generate("k", "gpt-6.2-sol", IMAGE, 5)
+    part = gpt.kwargs["messages"][1]["content"][0]
+    assert part["type"] == "image_url" and part["image_url"]["url"].startswith("data:image/png;base64,")
+
+    gemini = Recorder(_gemini_response("texto lido"))
+    await GeminiProvider(_gemini(gemini)).generate("k", "gemini-3.8-flash", IMAGE, 5)
+    assert gemini.kwargs["contents"][0].parts[0].inline_data.mime_type == "image/png"
+
+
+async def test_embeddings_em_lotes() -> None:
+    def openai_batch(**kwargs: Any) -> SimpleNamespace:
+        items = [SimpleNamespace(index=i, embedding=[float(i)] * 3) for i in range(len(kwargs["input"]))]
+        return SimpleNamespace(data=list(reversed(items)), usage=SimpleNamespace(prompt_tokens=7))
+
+    calls: list[dict[str, Any]] = []
+
+    async def create(**kwargs: Any) -> SimpleNamespace:
+        calls.append(kwargs)
+        return openai_batch(**kwargs)
+
+    client = SimpleNamespace(embeddings=SimpleNamespace(create=create))
+    result = await OpenAIProvider(lambda key: client).embed("k", "text-embedding-3-small", ["a", "b"], 5)  # type: ignore[arg-type,return-value]
+    assert result.vectors == ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)) and result.input_tokens == 7
+    assert calls[0]["dimensions"] == 1536
+
+    embed = Recorder(SimpleNamespace(embeddings=[SimpleNamespace(values=[0.5]), SimpleNamespace(values=[0.25])]))
+    aio = SimpleNamespace(models=SimpleNamespace(embed_content=embed))
+    gemini = await GeminiProvider(lambda key: SimpleNamespace(aio=aio)).embed(
+        "k", "gemini-embedding-2", ["oi", "tudo"], 5
+    )  # type: ignore[arg-type,return-value]
+    assert gemini.vectors == ((0.5,), (0.25,)) and gemini.input_tokens == 1
+    assert embed.kwargs["config"].output_dimensionality == 1536
+
+    embed.result = SimpleNamespace(embeddings=[SimpleNamespace(values=[0.5])])
+    with pytest.raises(ProviderFailure) as short:
+        await GeminiProvider(lambda key: SimpleNamespace(aio=aio)).embed("k", "gemini-embedding-2", ["a", "b"], 5)  # type: ignore[arg-type,return-value]
+    assert short.value.kind == "invalid_output"
+    embed.result = genai_errors.ServerError(500, {})
+    with pytest.raises(ProviderFailure):
+        await GeminiProvider(lambda key: SimpleNamespace(aio=aio)).embed("k", "gemini-embedding-2", ["a"], 5)  # type: ignore[arg-type,return-value]
+
+    async def broken(**kwargs: Any) -> None:
+        raise openai.APIConnectionError(request=REQ)
+
+    offline = SimpleNamespace(embeddings=SimpleNamespace(create=broken))
+    with pytest.raises(ProviderFailure):
+        await OpenAIProvider(lambda key: offline).embed("k", "text-embedding-3-small", ["a"], 5)  # type: ignore[arg-type,return-value]
+    with pytest.raises(ProviderFailure) as unsupported:
+        await AnthropicProvider(_anthropic(Recorder())).embed("k", "claude-opus-5-5", ["a"], 5)
+    assert unsupported.value.kind == "not_supported"

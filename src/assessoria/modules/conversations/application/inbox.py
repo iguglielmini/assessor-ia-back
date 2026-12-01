@@ -171,6 +171,7 @@ class InboxService:
                     requested_by_name=actor.user.name,
                     assigned_to_user_id=assignee.id if assignee else None,
                     at=at,
+                    taken_at=at if assignee else None,
                 )
             )
             label = HANDOFF_REASON_LABELS[request.reason].lower()
@@ -195,10 +196,10 @@ class InboxService:
             if conversation.mode is not Mode.QUEUE:
                 raise Conflict("Esta conversa não está na fila.", code="invalid_state")
             conversation = conversation.with_changes(mode=Mode.HUMAN, assignee_id=actor.user.id)
+            now = self._clock.now()
+            await uow.handoffs.mark_taken(conversation.id, now)
             text = f"{actor.user.name} assumiu a conversa"
-            conversation = await self._post(
-                uow, conversation, new_message(conversation, Author.SYSTEM, text, self._clock.now())
-            )
+            conversation = await self._post(uow, conversation, new_message(conversation, Author.SYSTEM, text, now))
             await uow.commit()
             return await self._detail(uow, actor, conversation)
 

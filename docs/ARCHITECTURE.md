@@ -51,13 +51,21 @@ src/assessoria/
 │   │   └── adapters/
 │   │       ├── inbound/http/        # /agents
 │   │       └── outbound/            # grafo LangGraph, SQL (JSONB)
-│   └── ai/                  # provedores de modelo, modelo por etapa, orçamento, uso e custo
-│       ├── domain/          # ModelInfo, ProviderKey, StageConfig, Budget, LlmUsage, catálogo e preços
-│       ├── application/     # ModelGateway (toda chamada de modelo), AiService (tela) e as portas
-│       └── adapters/
-│           ├── inbound/http/        # /ai
-│           └── outbound/            # Anthropic, OpenAI e Gemini (SDKs oficiais), SQL com cifra
-└── scripts/seed.py          # pessoas, chat, conversas e agentes da Aurora (iguais à API simulada)
+│   ├── ai/                  # provedores de modelo, modelo por etapa, orçamento, uso e custo
+│   │   ├── domain/          # ModelInfo, ProviderKey, StageConfig, Budget, LlmUsage, ExchangeRate, catálogo
+│   │   ├── application/     # ModelGateway (toda chamada de modelo), AiService (tela), DailyRate e as portas
+│   │   └── adapters/
+│   │       ├── inbound/http/        # /ai
+│   │       └── outbound/            # Anthropic, OpenAI e Gemini (SDKs oficiais), PTAX do BCB, SQL com cifra
+│   ├── knowledge/           # bases, documentos, leitura do texto, trechos e busca (RAG)
+│   │   ├── domain/          # KnowledgeBase, Document (estado, validade, versão), Chunk, Passage
+│   │   ├── application/     # KnowledgeService (tela), DocumentProcessor, Retriever e as portas
+│   │   └── adapters/
+│   │       ├── inbound/http/        # /knowledge-bases e /documents
+│   │       └── outbound/            # leitor (pypdf, pypdfium2), fila em segundo plano, SQL com cifra e pgvector
+│   ├── reports/             # Painel: só leitura sobre o que os outros módulos gravam
+│   └── channels/            # por enquanto só a leitura do estado (conectar vem na fatia de integrações)
+└── scripts/seed.py          # pessoas, chat, conversas, agentes, bases e documentos da Aurora
 ```
 
 **Direção das dependências** (a regra que não se quebra):
@@ -98,6 +106,11 @@ container.py      ──►  todos (é o único que conhece as duas pontas)
 | `POST /agents/test` | simulador (rascunho ou publicado) |
 | `GET /ai/config`, `GET /ai/usage?period=7d\|30d\|month` | provedores, modelos, etapas, orçamento; uso e custo |
 | `PUT/DELETE /ai/providers/{openai\|gemini\|anthropic}`, `PUT /ai/stages/{stage}`, `PUT /ai/budget` | chaves, modelo por etapa e orçamento |
+| `GET /knowledge-bases`, `POST /knowledge-bases` | bases de conhecimento |
+| `GET /documents?baseId=`, `POST /documents` (multipart), `POST /documents/text` | documentos: listar, enviar arquivo, escrever |
+| `PATCH /documents/{id}`, `POST /documents/{id}/reprocess` | validade, desativar e reativar, ler de novo |
+| `GET /reports/overview?period=today\|7d\|30d`, `GET /reports/live` | Painel |
+| `GET /channels`, `GET /channels/events` | Canais, **só leitura** por enquanto |
 | `GET /health` | verificação de saúde |
 
 Os demais contratos estão descritos no `docs/ARCHITECTURE.md` do front, por tela.
@@ -228,6 +241,54 @@ Onde a API difere do mock:
 | `stage` do corpo diferente do endereço | usa o do endereço | `422 stage_mismatch` |
 | Uso e custo | números gerados | agregados reais de `llm_usage` |
 
+## Conhecimento (fatia 3)
+
+Contratos: `src/features/knowledge/types.ts` e `src/lib/api/mock/knowledge.ts` do front. Todos
+consultam (`knowledge:view`); administrador e gerente alteram (`knowledge:manage`).
+
+- **Envio:** PDF, imagem (JPG, PNG, WebP) ou TXT, até 20 MB, ou texto escrito. O tipo é conferido **pelo conteúdo** (assinatura do arquivo), não só pela extensão: `415 unsupported_type`, `413 file_too_large`, `422 file_required`. Enviar de novo um arquivo com o mesmo título na mesma base cria a **versão seguinte**; a anterior continua valendo até a nova ficar pronta.
+- **Estado** (calculado no backend): `processing`, `ready`, `scheduled` (validade ainda não começou), `expired` (fim da validade, não incluso), `error` e `inactive`.
+- **Processamento** em segundo plano, dentro da API (`InProcessQueue`). As etapas são `received → extracting → chunking → embedding → done` (ou `failed`, com a mensagem para a tela), e cada etapa fica gravada. Ao subir, a API retoma o que ficou no meio.
+  - **Leitura:** texto do PDF com `pypdf`. Página sem texto (escaneada) vira PNG com `pypdfium2` e é lida pelo modelo, na etapa `ocr`. Imagem vai direto para a leitura. PDF com senha e arquivo corrompido falham com explicação.
+  - **Trechos:** de até cerca de 3 mil caracteres, quebrando em parágrafos, com sobreposição.
+  - **Vetores:** etapa `embeddings` do `ModelGateway` (OpenAI ou Gemini, 1536 dimensões, com registro em `llm_usage`). Trocar o modelo de embeddings na tela de IA lê todos os documentos de novo, porque vetores de modelos diferentes não se comparam.
+- **Privacidade (decisão da fatia 3):**
+  - CPF e cartão são **sempre** redigidos antes de virar trecho: nunca vão ao modelo de embeddings, nunca ficam guardados e nunca chegam a um assistente.
+  - Telefone, e-mail e CNPJ ficam, porque costumam ser o contato da própria empresa. O documento sai com `piiWarning: true` (campo a mais no contrato, que o zod do front ignora até a tela usar).
+  - O arquivo original (`document_files`) e os trechos (`document_chunks`) ficam **cifrados**.
+- **Busca para os assistentes (RAG):** a pergunta, já redigida, vira vetor e busca os 5 trechos mais próximos (`<=>` cosseno, índice HNSW), só de documentos:
+  - das bases do assistente, **nunca de base interna**;
+  - ativos, prontos e dentro da validade;
+  - na versão mais nova que está pronta;
+  - com vetores do mesmo modelo de embedding.
+
+  O especialista recebe os trechos numerados, responde só com eles e devolve quais usou. Eles viram as `sources` da resposta e os `cited_documents` da execução (para o Painel).
+- **Bases do assistente:** ao salvar, a API confere `422 base_not_found` e `422 internal_base`, como no mock.
+
+## Painel (fatia 3)
+
+Contratos: `src/features/reports/types.ts`. Todos os perfis (`reports:view`). Os dias e as horas são
+contados no fuso da empresa, e cada indicador vem com o período anterior de mesmo tamanho.
+
+| Bloco | Como é calculado |
+|---|---|
+| Agora | conversas abertas por modo; maior espera = agora menos o transbordo mais recente das que estão na fila |
+| Conversas e % resolvida pelo bot | conversas que **começaram** no período; resolvida = nunca transferida |
+| Transbordos | do período, automáticos e manuais, e por motivo (os 6 do front) |
+| Tempo até assumir | mediana entre o transbordo e `handoffs.taken_at` (marcado ao assumir). Transferência direta para alguém não conta |
+| p95 da primeira resposta | a primeira execução do agente em cada conversa (`agent_runs`, sem o simulador) |
+| Execuções com falha | `agent_runs` com erro |
+| Agentes | especialistas ativos da versão no ar: conversas, resolução, latência p50/p95, falhas e tokens (`llm_usage`) |
+| Documentos mais citados | `agent_runs.cited_documents` |
+| Perguntas sem resposta | a última mensagem do cliente antes de cada transbordo automático por falta de resposta, **redigida** e agrupada pelo texto. **Só para administrador e gerente**; para o funcionário, a lista vem vazia (ele não lê a fila) |
+| Canais | conversas por canal; os erros ficam em 0 até a fatia de canais |
+
+## Canais (só leitura)
+
+`GET /channels` mostra Telegram e WhatsApp desconectados (com o número do Sandbox e a URL do webhook,
+`PUBLIC_API_URL` + `/webhooks/twilio/whatsapp`) e o chat interno ativo. `GET /channels/events`
+volta vazio. Só o administrador (`channels:manage`). Conectar é a próxima fatia.
+
 ## Privacidade (LGPD)
 
 Decisão da fatia 1: as portas ficam em `shared/domain/privacy.py` e os adaptadores em
@@ -236,8 +297,8 @@ anonimizar os dados de um cliente (direitos do titular) vão para um `modules/pr
 
 | Porta | Adaptador | Onde é usada hoje |
 |---|---|---|
-| `PiiRedactor` | regex com dígito verificador: CPF, CNPJ, cartão (Luhn), telefone brasileiro, e-mail | antes do agente (atendimento e simulador); filtro de logs |
-| `FieldCipher` | AES-256-GCM no formato `v1:` + base64, com o contexto `tabela.coluna:id` como dado associado | todo texto do cliente em repouso; chaves dos provedores de IA |
+| `PiiRedactor` | regex com dígito verificador: CPF, CNPJ, cartão (Luhn), telefone brasileiro, e-mail | antes do agente (atendimento e simulador); documentos (CPF e cartão); perguntas sem resposta no Painel; filtro de logs |
+| `FieldCipher` | AES-256-GCM no formato `v1:` + base64, com o contexto `tabela.coluna:id` como dado associado | todo texto do cliente em repouso; chaves dos provedores de IA; arquivo original e trechos dos documentos |
 | `BlindIndex` | HMAC-SHA256 de `empresa:canal` + identificador normalizado | achar o contato pelo telefone ou id |
 | `AuditLog` | tabela `audit_events`, só de inserção (um gatilho no banco recusa `UPDATE` e `DELETE`) | abrir conversa |
 
@@ -250,7 +311,9 @@ anonimizar os dados de um cliente (direitos do titular) vão para um `modules/pr
 | `audit_events` | nunca guarda conteúdo | | quem, quando, ação, conversa, contato, motivo |
 | `ai_provider_keys` | chave do provedor | | provedor, quando foi validada |
 | `llm_usage` | nunca guarda texto | | etapa, provedor, região, modelo, tokens, latência, custo |
-| `agent_runs` | nunca guarda texto | | resultado, motivo, intenções (nomes de agentes e confiança), passos, latência |
+| `agent_runs` | nunca guarda texto | | resultado, motivo, intenções (nomes de agentes e confiança), passos, latência, ids dos documentos citados |
+| `document_files` | arquivo original (`data_enc`, bytes) | | tipo do arquivo |
+| `document_chunks` | texto do trecho (já sem CPF e cartão) | | vetor de busca, modelo que gerou |
 
 - **Chaves:** `FIELD_CIPHER_KEY` e `BLIND_INDEX_KEY`, com 32 bytes em base64 e diferentes entre si. Em produção a API não sobe sem elas; fora de produção usa chaves fixas de desenvolvimento. Um texto cifrado copiado para outra linha ou coluna não decifra.
 - **Agente:** recebe só texto redigido (`[CPF_1]`, `[TELEFONE_1]`…), com o histórico redigido pelo mesmo mapa, no atendimento e no simulador. O prompt pede para repetir o marcador, nunca adivinhar o valor. Os marcadores são desfeitos na resposta, dentro da API. As diretrizes e instruções da empresa vão sem redação, porque são texto da empresa.
@@ -263,15 +326,13 @@ anonimizar os dados de um cliente (direitos do titular) vão para um `modules/pr
 
 | Módulo | Portas previstas | Adaptadores |
 |---|---|---|
-| `knowledge` | `DocumentRepository`, `FileStorage`, `TextExtractor` (PDF e OCR), `Embedder`, `VectorIndex` | SQL; disco ou S3/GCS; OCR e embeddings pelas etapas `ocr` e `embeddings` do `ModelGateway`; pgvector |
-| `channels` | `ChannelGateway` (enviar), `WebhookVerifier` (assinatura), `EventLog` | Telegram (`secret_token`), Twilio (`X-Twilio-Signature`), interno |
-| `reports` | consultas de leitura (sem portas de escrita) | SQL agregado sobre `conversations`, `handoffs`, `agent_runs` e `llm_usage` |
+| `channels` | `ChannelGateway` (enviar), `WebhookVerifier` (assinatura), `EventLog` | Twilio (`X-Twilio-Signature`), Telegram (`secret_token`), interno |
+| `privacy` | exportar e anonimizar os dados de um cliente, retenção | SQL; job de retenção |
 
-Pontos que já ficam decididos para esses módulos:
+Pontos que já ficam decididos:
 
-- **Webhooks** entram por um caso de uso que confere a assinatura, **deduplica** pelo id do provedor (`update_id`, `MessageSid`) e enfileira. Envio sem confirmação vira `uncertain_delivery` e não é reenviado sozinho.
-- **Toda chamada de modelo** passa pelo `LanguageModel` (`ModelGateway`), inclusive embeddings e OCR. O `LLMProvider` ganha a chamada de embeddings na fatia 3.
-- **Conhecimento:** o especialista passa a filtrar o RAG pelas suas `baseIds` e pela validade, e as `sources` da resposta deixam de vir vazias. A regra "base interna nunca vai para agente" entra junto.
+- **Webhooks** entram por um caso de uso que confere a assinatura, **deduplica** pelo id do provedor (`update_id`, `MessageSid`) e enfileira. Envio sem confirmação vira `uncertain_delivery` e não é reenviado sozinho. A entrada reaproveita `CustomerChatService.receive`.
+- **Toda chamada de modelo** passa pelo `LanguageModel` (`ModelGateway`), inclusive leitura de imagem e embeddings.
 
 ## Criando um módulo novo (checklist)
 
@@ -289,7 +350,7 @@ Pontos que já ficam decididos para esses módulos:
 |---|---|---|
 | `tests/unit` | domínio, casos de uso, segurança e privacidade (redator, cifra, índice cego, logs, modelo sem dado pessoal), o grafo do LangGraph e os adaptadores dos provedores | adaptadores em memória (`tests/fakes.py`), relógio fixo, um modelo falso (`brain`) e clientes falsos no lugar dos SDKs. **Nenhum teste chama provedor de verdade** |
 | `tests/api` | contrato HTTP: corpo em camelCase, cookie, códigos de erro | `httpx.ASGITransport` com o container em memória |
-| `tests/integration` | migrações, repositórios SQL, nada em claro no banco (nem a chave do provedor), auditoria só de inserção, `llm_usage` e `agent_runs` sem texto e o fluxo completo do widget ao LangGraph | Postgres real, quando `TEST_DATABASE_URL` existe (o CI sobe um) |
+| `tests/integration` | migrações, repositórios SQL, nada em claro no banco (nem a chave do provedor, nem arquivo ou trecho de documento), auditoria só de inserção, `llm_usage` e `agent_runs` sem texto, busca de verdade no pgvector, leitor do Painel e o fluxo completo do widget ao LangGraph | Postgres real, quando `TEST_DATABASE_URL` existe (o CI sobe um) |
 
 A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 
@@ -304,6 +365,9 @@ A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 - **Preços e ids dos modelos** (`catalog.py`) foram conferidos nas páginas dos provedores em 2026-12-01. Confira de novo antes de produção.
 - O widget responde na mesma requisição, depois do agente (alguns segundos com modelo de verdade). Se ficar lento, a resposta pode ir para uma fila; o widget já busca as mensagens novas sozinho.
 - Chaves de provedor por empresa. Se a plataforma ganhar um administrador global, as chaves podem passar a ser da plataforma, como diz o comentário no front.
+- **Processamento de documentos dentro da API.** Basta com uma réplica; com mais de uma, troque o `InProcessQueue` por um worker com fila (por exemplo, arq com Redis) implementando a mesma porta `ProcessingQueue`.
+- Documentos grandes: o arquivo fica no banco (até 20 MB, cifrado). Se o volume crescer, um `FileVault` em S3/GCS com cifra do lado do servidor substitui sem mexer nas regras.
+- Canais só em leitura: conectar Telegram e WhatsApp (Twilio) é a próxima fatia.
 - Chave revogada depois de salva: a chamada falha e cai no reserva, mas a tela não mostra `status: error`. Falta marcar o provedor quando a chamada responder `auth_failed`.
 - Não há rota para encerrar conversa (modo `closed`).
 - Mensagens de validação do Pydantic (`details`) ainda em inglês; o `message` principal já é em português.

@@ -28,7 +28,8 @@ URL = os.environ.get("TEST_DATABASE_URL")
 TABLES = (
     "companies, users, sessions, audit_events, chat_settings, contacts, widget_sessions, "
     "conversations, messages, handoffs, ai_provider_keys, ai_stages, ai_budgets, llm_usage, "
-    "agent_router_drafts, agent_specialists, agent_publications, agent_runs, exchange_rates"
+    "agent_router_drafts, agent_specialists, agent_publications, agent_runs, exchange_rates, "
+    "knowledge_bases, documents, document_files, document_chunks"
 )
 pytestmark = pytest.mark.skipif(not URL, reason="defina TEST_DATABASE_URL para rodar contra o Postgres")
 

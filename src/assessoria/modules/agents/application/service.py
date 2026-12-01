@@ -39,6 +39,7 @@ from .playbook import RECEPTION
 from .ports import (
     AgentsUnitOfWork,
     AgentsUnitOfWorkFactory,
+    KnowledgeDirectory,
     Orchestrator,
     RunContext,
     RunResult,
@@ -102,7 +103,9 @@ class AgentsService:
         orchestrator: Orchestrator,
         redactor: PiiRedactor,
         clock: Clock,
+        directory: KnowledgeDirectory | None = None,
     ) -> None:
+        self._directory = directory
         self._uow = uow
         self._orchestrator = orchestrator
         self._redactor = redactor
@@ -126,6 +129,7 @@ class AgentsService:
     async def create_specialist(self, actor: Actor, draft: SpecialistDraft) -> SpecialistView:
         _require(actor, Permission.AGENTS_MANAGE)
         draft = draft.validated()
+        await self._check_bases(actor.company.id, draft.base_ids)
         async with self._uow() as uow:
             await _unique_name(uow, actor.company.id, draft.name, None)
             specialist = Specialist(new_id("a"), actor.company.id, draft, self._clock.now())
@@ -136,6 +140,7 @@ class AgentsService:
     async def save_specialist(self, actor: Actor, specialist_id: str, draft: SpecialistDraft) -> SpecialistView:
         _require(actor, Permission.AGENTS_MANAGE)
         draft = draft.validated()
+        await self._check_bases(actor.company.id, draft.base_ids)
         async with self._uow() as uow:
             current = await uow.specialists.get(specialist_id)
             if current is None or current.company_id != actor.company.id:
@@ -168,6 +173,20 @@ class AgentsService:
             )
             await uow.commit()
             return await _view(uow, company_id)
+
+    async def _check_bases(self, company_id: str, base_ids: Sequence[str]) -> None:
+        """Base que não existe ou é interna nunca vai para um agente que fala com cliente."""
+        if self._directory is None or not base_ids:
+            return
+        known = await self._directory.bases(company_id)
+        for base_id in base_ids:
+            info = known.get(base_id)
+            if info is None:
+                raise InvalidInput("Uma das bases não existe mais.", code="base_not_found")
+            if info.internal:
+                raise InvalidInput(
+                    f"A base “{info.name}” é interna e não pode ser usada por agentes.", code="internal_base"
+                )
 
     # ---------- execução ----------
 
@@ -248,6 +267,7 @@ class AgentsService:
                     latency_ms=latency,
                     created_at=self._clock.now(),
                     error=result.error,
+                    cited_documents=result.cited_documents,
                 )
             )
             await uow.commit()

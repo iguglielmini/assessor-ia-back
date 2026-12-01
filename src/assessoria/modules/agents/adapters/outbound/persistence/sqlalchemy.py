@@ -204,6 +204,7 @@ class SqlRunRepository:
                 steps=run.steps,
                 latency_ms=run.latency_ms,
                 error=run.error,
+                cited_documents=list(run.cited_documents),
                 created_at=run.created_at,
             )
         )

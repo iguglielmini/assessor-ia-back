@@ -19,9 +19,14 @@ dependencies = [
     "httpx>=0.29.0",
     "langgraph>=1.0",
     "openai>=2.0",
+    "pgvector>=0.5.1",
+    "pillow>=13.0.0",
     "pydantic>=2.12",
     "pydantic-settings>=2.11",
+    "pypdf>=7.2.0",
+    "pypdfium2>=5.15.2",
     "python-dotenv>=1.2.4",
+    "python-multipart>=0.0.34",
     "sqlalchemy[asyncio]>=2.0.44",
     "tzdata>=2026.6",
     "uvicorn[standard]>=0.38",
@@ -79,3 +84,8 @@ strict = true
 mypy_path = "src"
 packages = ["assessoria"]
 plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+# Sem tipos publicados; usado só no leitor de PDF (renderizar página para a leitura de imagem).
+module = ["pypdfium2", "pypdfium2.*"]
+ignore_missing_imports = true

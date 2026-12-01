@@ -153,6 +153,8 @@ class Handoff:
     requested_by_name: str | None
     assigned_to_user_id: str | None
     at: datetime
+    #: Quando alguém da equipe assumiu a conversa depois deste transbordo (tempo até assumir, no Painel).
+    taken_at: datetime | None = None
 
 
 _DIGITS = re.compile(r"\D")

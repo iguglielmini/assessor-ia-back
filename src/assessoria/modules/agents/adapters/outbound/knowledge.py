@@ -1,0 +1,38 @@
+"""Os agentes consultando o módulo de conhecimento: a busca nos documentos e a lista de bases."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from assessoria.modules.agents.application.ports import BaseInfo, Reference
+from assessoria.modules.knowledge.application.ports import KnowledgeUnitOfWorkFactory
+from assessoria.modules.knowledge.application.retrieval import Retriever
+
+
+class DocumentSearch:
+    def __init__(self, retriever: Retriever) -> None:
+        self._retriever = retriever
+
+    async def search(
+        self,
+        company_id: str,
+        base_ids: Sequence[str],
+        question: str,
+        *,
+        run_id: str,
+        conversation_id: str | None,
+        agent_id: str,
+    ) -> list[Reference]:
+        passages = await self._retriever.search(
+            company_id, base_ids, question, conversation_id=conversation_id, run_id=run_id, agent_id=agent_id
+        )
+        return [Reference(p.document_id, p.title, p.base_name, p.text) for p in passages]
+
+
+class BaseDirectory:
+    def __init__(self, uow: KnowledgeUnitOfWorkFactory) -> None:
+        self._uow = uow
+
+    async def bases(self, company_id: str) -> dict[str, BaseInfo]:
+        async with self._uow() as uow:
+            return {b.id: BaseInfo(b.name, b.internal) for b in await uow.bases.list(company_id)}

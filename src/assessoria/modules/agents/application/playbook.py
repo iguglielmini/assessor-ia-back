@@ -29,7 +29,7 @@ from assessoria.shared.domain.llm import (
 )
 
 from ..domain.models import Fallback, HandoffKind, IntentScore, Outcome
-from .ports import Part, RunContext, RunResult, Team, TeamMember, Turn
+from .ports import KnowledgeSearch, Part, Reference, RunContext, RunResult, Source, Team, TeamMember, Turn
 
 RECEPTION = "Recepção"
 #: Começo da pergunta de esclarecimento. Serve para contar quantas vezes seguidas o roteador não entendeu.
@@ -67,6 +67,7 @@ class Answer:
     answered: bool
     needs_human: bool
     failed: bool = False
+    sources: tuple[Source, ...] = ()
 
 
 def _messages(turn: Turn) -> tuple[LlmMessage, ...]:
@@ -127,20 +128,29 @@ def parse_route(team: Team, data: dict[str, Any]) -> Route:
     return Route(intents, bool(data.get("customerWantsHuman")))
 
 
-def specialist_request(team: Team, member: TeamMember, turn: Turn, others: Sequence[str]) -> LlmRequest:
+def specialist_request(
+    team: Team, member: TeamMember, turn: Turn, others: Sequence[str], references: Sequence[Reference] = ()
+) -> LlmRequest:
     draft = member.draft
     shared = (
         f"Outros assistentes cuidam de: {'; '.join(others)}. Responda só a parte sobre o seu assunto.\n"
         if others
         else ""
     )
+    if references:
+        found = "\n\n".join(f"[{n}] {r.title} ({r.base_name})\n{r.text}" for n, r in enumerate(references, 1))
+        knowledge = f"Trechos dos documentos da empresa (numerados):\n{found}\n\n"
+    else:
+        knowledge = "Nenhum trecho dos documentos da empresa foi encontrado para esta pergunta.\n\n"
     system = (
         f"{team.router.guidelines}\n\n"
         f"Você é o assistente {draft.name}. Você atende: {draft.intent}\n\n"
         f"Instruções da empresa:\n{draft.instructions}\n\n"
+        f"{knowledge}"
         f"{shared}"
-        "Use só o que está nas diretrizes e nas instruções acima. Se a resposta não estiver ali, não invente: "
-        "marque answered como false e diga ao cliente, em uma frase, que vai confirmar com a equipe.\n"
+        "Use só o que está nas diretrizes, nas instruções e nos trechos acima. Se a resposta não estiver ali, não "
+        "invente: marque answered como false e diga ao cliente, em uma frase, que vai confirmar com a equipe.\n"
+        "Em sources, liste os números dos trechos que você usou (vazio se não usou nenhum).\n"
         "Marque needsHuman como true só quando as instruções mandarem passar este caso para a equipe.\n"
         "Escreva a resposta para o cliente em answer, em português, curta e sem markdown.\n"
         f"{_PRIVACY}"
@@ -151,16 +161,18 @@ def specialist_request(team: Team, member: TeamMember, turn: Turn, others: Seque
             "answer": {"type": "string"},
             "answered": {"type": "boolean"},
             "needsHuman": {"type": "boolean"},
+            "sources": {"type": "array", "items": {"type": "integer"}},
         },
-        "required": ["answer", "answered", "needsHuman"],
+        "required": ["answer", "answered", "needsHuman", "sources"],
         "additionalProperties": False,
     }
     return LlmRequest(system, _messages(turn), schema=schema, max_tokens=SPECIALIST_MAX_TOKENS, effort=Effort.MEDIUM)
 
 
 class Playbook:
-    def __init__(self, model: LanguageModel) -> None:
+    def __init__(self, model: LanguageModel, knowledge: KnowledgeSearch | None = None) -> None:
         self._model = model
+        self._knowledge = knowledge
 
     async def route(self, team: Team, turn: Turn, ctx: RunContext) -> Route:
         if not team.members:
@@ -174,14 +186,30 @@ class Playbook:
 
     async def answer(self, team: Team, member: TeamMember, turn: Turn, ctx: RunContext, route: Route) -> Answer:
         others = [i.agent_name for i in route.chosen if i.agent_id != member.id]
+        references: list[Reference] = []
+        if self._knowledge is not None and member.draft.base_ids:
+            references = await self._knowledge.search(
+                ctx.company_id,
+                member.draft.base_ids,
+                turn.text,
+                run_id=ctx.run_id,
+                conversation_id=ctx.conversation_id,
+                agent_id=member.id,
+            )
         call = CallContext(ctx.company_id, Stage.SPECIALISTS, ctx.conversation_id, ctx.run_id, member.id)
         try:
-            result = await self._model.generate(call, specialist_request(team, member, turn, others))
+            result = await self._model.generate(call, specialist_request(team, member, turn, others, references))
         except ModelUnavailable:
             return Answer(member, "", answered=False, needs_human=False, failed=True)
         data = result.data or {}
         text = str(data.get("answer") or "").strip()
-        return Answer(member, text, bool(data.get("answered")) and bool(text), bool(data.get("needsHuman")))
+        used = [n for n in data.get("sources") or [] if isinstance(n, int) and 1 <= n <= len(references)]
+        sources = tuple(
+            Source(references[n - 1].title, references[n - 1].base_name, references[n - 1].document_id)
+            for n in dict.fromkeys(used)
+        )
+        answered = bool(data.get("answered")) and bool(text)
+        return Answer(member, text, answered, bool(data.get("needsHuman")), sources=sources)
 
 
 def misses_in_a_row(turn: Turn) -> int:
@@ -257,7 +285,7 @@ def decide(team: Team, turn: Turn, route: Route, answers: Sequence[Answer]) -> R
     handoff: tuple[HandoffKind, str] | None = None
     for answer in answers:
         draft = answer.member.draft
-        parts.append(Part(answer.member.id, draft.name, answer.text or NO_ANSWER_TEXT))
+        parts.append(Part(answer.member.id, draft.name, answer.text or NO_ANSWER_TEXT, answer.sources))
         if handoff is not None or not draft.can_handoff:
             continue
         # As instruções mandarem transferir é mais específico do que não saber responder.

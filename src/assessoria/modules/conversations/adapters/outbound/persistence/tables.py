@@ -104,3 +104,4 @@ class HandoffRow(Base):
     requested_by_name: Mapped[str | None] = mapped_column(String(80), nullable=True)
     assigned_to_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     at: Mapped[datetime] = mapped_column(UtcDateTime())
+    taken_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)

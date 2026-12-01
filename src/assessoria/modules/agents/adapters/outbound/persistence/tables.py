@@ -65,4 +65,6 @@ class AgentRunRow(Base):
     steps: Mapped[int] = mapped_column(Integer)
     latency_ms: Mapped[int] = mapped_column(Integer)
     error: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    #: Ids dos documentos citados nas respostas (para os mais citados, no Painel).
+    cited_documents: Mapped[list[str]] = mapped_column(JSONB, server_default="[]")
     created_at: Mapped[datetime] = mapped_column(UtcDateTime())

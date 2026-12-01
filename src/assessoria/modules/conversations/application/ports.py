@@ -84,6 +84,9 @@ class MessageRepository(Protocol):
 class HandoffRepository(Protocol):
     async def latest_for(self, conversation_ids: Sequence[str]) -> dict[str, Handoff]: ...
     async def add(self, handoff: Handoff) -> None: ...
+    async def mark_taken(self, conversation_id: str, at: datetime) -> None:
+        """Marca quando alguém assumiu, no transbordo mais recente que ainda não tinha sido assumido."""
+        ...
 
 
 class ConversationUnitOfWork(Protocol):

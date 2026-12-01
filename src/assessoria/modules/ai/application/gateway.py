@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
 from assessoria.shared.domain.ids import new_id
-from assessoria.shared.domain.llm import CallContext, LlmRequest, LlmResult, ModelUnavailable
+from assessoria.shared.domain.llm import CallContext, Embeddings, LlmRequest, LlmResult, ModelUnavailable
 from assessoria.shared.domain.ports import Clock
 
 from ..domain import catalog
@@ -25,6 +25,13 @@ from ..domain.models import LlmUsage, ModelInfo, OnLimit, ProviderId, ProviderKe
 from .ports import AiUnitOfWorkFactory, LLMProvider, ProviderFailure, UsdBrl
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _Tokens:
+    input_tokens: int
+    output_tokens: int
+    region: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +60,24 @@ class ModelGateway:
         self._timeout = timeout_seconds
 
     async def generate(self, ctx: CallContext, request: LlmRequest) -> LlmResult:
+        async def call(provider: LLMProvider, key: str, model: ModelInfo) -> tuple[LlmResult, _Tokens]:
+            result = await provider.generate(key, model.id, request, self._timeout)
+            return result, _Tokens(result.input_tokens, result.output_tokens, result.region)
+
+        result, _ = await self._run(ctx, call)
+        return result
+
+    async def embed(self, ctx: CallContext, texts: Sequence[str]) -> Embeddings:
+        async def call(provider: LLMProvider, key: str, model: ModelInfo) -> tuple[Embeddings, _Tokens]:
+            result = await provider.embed(key, model.id, texts, self._timeout)
+            return Embeddings(result.vectors, model.id), _Tokens(result.input_tokens, 0, None)
+
+        embeddings, _ = await self._run(ctx, call)
+        return embeddings
+
+    async def _run[T](
+        self, ctx: CallContext, call: Callable[[LLMProvider, str, ModelInfo], Awaitable[tuple[T, _Tokens]]]
+    ) -> tuple[T, ModelInfo]:
         attempts, keys = await self._plan(ctx)
         for attempt in attempts:
             key = keys.get(attempt.model.provider)
@@ -61,16 +86,14 @@ class ModelGateway:
                 continue
             started = time.perf_counter()
             try:
-                result = await self._providers[attempt.model.provider].generate(
-                    key.key, attempt.model.id, request, self._timeout
-                )
+                result, tokens = await call(self._providers[attempt.model.provider], key.key, attempt.model)
             except ProviderFailure as failure:
                 # Só o código do erro: nada do texto enviado entra no log.
                 log.warning("modelo %s falhou (%s) na etapa %s", attempt.model.id, failure.kind, ctx.stage.value)
                 await self._record(ctx, attempt, None, _ms(started), failure.kind)
                 continue
-            await self._record(ctx, attempt, result, _ms(started), None)
-            return result
+            await self._record(ctx, attempt, tokens, _ms(started), None)
+            return result, attempt.model
         raise ModelUnavailable(ctx.stage.value)
 
     async def _plan(self, ctx: CallContext) -> tuple[list[_Attempt], dict[ProviderId, ProviderKey]]:
@@ -95,7 +118,7 @@ class ModelGateway:
         return attempts, keys
 
     async def _record(
-        self, ctx: CallContext, attempt: _Attempt, result: LlmResult | None, latency_ms: int, error: str | None
+        self, ctx: CallContext, attempt: _Attempt, result: _Tokens | None, latency_ms: int, error: str | None
     ) -> None:
         model = attempt.model
         input_tokens = result.input_tokens if result else 0

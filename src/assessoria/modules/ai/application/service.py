@@ -40,6 +40,7 @@ from .ports import (
     AiUnitOfWork,
     AiUnitOfWorkFactory,
     ConversationStats,
+    EmbeddingsListener,
     KeyRejected,
     LLMProvider,
     ProviderFailure,
@@ -126,7 +127,9 @@ class AiService:
         stats: ConversationStats,
         clock: Clock,
         rates: UsdBrl,
+        embeddings_listener: EmbeddingsListener | None = None,
     ) -> None:
+        self._embeddings_listener = embeddings_listener
         self._uow = uow
         self._providers = providers
         self._stats = stats
@@ -196,9 +199,14 @@ class AiService:
                     )
             if fallback_model_id == model_id:
                 raise InvalidInput("O modelo reserva precisa ser diferente do principal.", code="same_fallback")
+            previous = next(s for s in await _stages(uow, actor.company.id) if s.stage is stage)
             await uow.stages.save(StageConfig(actor.company.id, stage, model_id, fallback_model_id))
             await uow.commit()
-            return await self._view(uow, actor.company.id)
+            view = await self._view(uow, actor.company.id)
+        # Vetores de modelos diferentes não se comparam: com outro modelo, os documentos são lidos de novo.
+        if stage is Stage.EMBEDDINGS and previous.model_id != model_id and self._embeddings_listener:
+            await self._embeddings_listener.embeddings_changed(actor.company.id)
+        return view
 
     async def save_budget(self, actor: Actor, monthly_limit: Decimal | None, on_limit: OnLimit) -> AiConfigView:
         _require(actor)

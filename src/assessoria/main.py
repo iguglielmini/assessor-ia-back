@@ -17,9 +17,12 @@ from .config import Settings
 from .container import Container, build_container
 from .modules.agents.adapters.inbound.http import router as agents_router
 from .modules.ai.adapters.inbound.http import router as ai_router
+from .modules.channels.adapters.inbound.http import router as channels_router
 from .modules.conversations.adapters.inbound.http import router as conversations_router
 from .modules.conversations.adapters.inbound.http import widget_router
 from .modules.identity.adapters.inbound.http import auth_router, team_router
+from .modules.knowledge.adapters.inbound.http import router as knowledge_router
+from .modules.reports.adapters.inbound.http import router as reports_router
 from .shared.infrastructure.http.errors import install_error_handlers
 from .shared.infrastructure.privacy.logging import install_log_redaction
 
@@ -30,6 +33,7 @@ def create_app(container: Container | None = None, settings: Settings | None = N
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        await app_container.start()
         yield
         await app_container.close()
 
@@ -57,6 +61,10 @@ def create_app(container: Container | None = None, settings: Settings | None = N
     app.include_router(widget_router.router)
     app.include_router(ai_router.router)
     app.include_router(agents_router.router)
+    app.include_router(knowledge_router.bases_router)
+    app.include_router(knowledge_router.documents_router)
+    app.include_router(reports_router.router)
+    app.include_router(channels_router.router)
     widget_router.install_widget_cors(app)
     return app
 

@@ -44,10 +44,10 @@ reescreve para esta API sem o prefixo, então não há CORS.
 - Pronto: `modules/identity` (login, sessão, primeiro acesso, equipe), seed da Aurora, migração `0001_identidade`.
 - Pronto (fatia 1): `modules/conversations` (caixa da equipe, transbordo, chat do site via `/widget`) e a base de privacidade em `shared/` (redator, cifra, índice cego, auditoria, filtro de logs), migração `0002_conversas_e_privacidade`.
 - Pronto (fatia 2): `modules/agents` (Recepção e Assistentes, rascunho e publicação, simulador, grafo no LangGraph) e `modules/ai` (OpenAI, Gemini e Anthropic atrás de `LLMProvider`, `ModelGateway` com reserva e orçamento, registro em `llm_usage`, tela de uso e custo, cotação do dólar do dia pela PTAX do Banco Central), migrações `0003_agentes_e_ia` e `0004_cotacao_do_dolar`. As conversas do widget já são respondidas pelos agentes publicados.
-- Próximos, nesta ordem (fatias verticais, cada uma termina com o front ligado sem mock):
-  3. `knowledge` (upload, extração, trechos, pgvector), e os especialistas passam a consultar as bases
-  4. `channels` externos: Telegram, depois WhatsApp pelo Twilio Sandbox; limite de tentativas no login
-  5. `reports` (Painel) e uso/custo de IA
+- Pronto (fatia 3): `modules/knowledge` (bases, documentos com versão e validade, leitura de PDF, imagem e TXT, trechos com pgvector, busca para os assistentes com fontes citadas) e `modules/reports` (Painel); `modules/channels` só com a leitura do estado. Migração `0005_conhecimento_e_painel`.
+- Próximos (fatias verticais, cada uma termina com o front ligado sem mock):
+  4. `channels` de verdade: WhatsApp pelo Twilio Sandbox, depois Telegram; limite de tentativas no login
+  5. `privacy`: exportar e anonimizar os dados de um cliente, retenção (decisões jurídicas pendentes)
 - A camada de privacidade (LGPD, abaixo) nasce na fatia 1 e acompanha todas as outras.
 
 ## Privacidade e LGPD
@@ -82,7 +82,7 @@ Regras:
 7. **Retenção.** Cada empresa tem um prazo de guarda das conversas (padrão sugerido 180 dias, configurável). Um job anonimiza o que passou do prazo. O prazo padrão é pendência jurídica.
 8. **Transparência.** Na primeira mensagem de um cliente em cada canal, o agente envia um aviso curto de privacidade, com texto configurável pela empresa, e o envio fica registrado. O texto é pendência jurídica.
 9. **Transferência internacional.** Cada chamada de modelo registra provedor e região em `llm_usage`, para a empresa saber para onde o dado foi. A tela de IA já mostra os provedores; a escolha de provedor é da empresa.
-10. **Conhecimento.** Documento enviado à base passa pelo `PiiRedactor` antes de virar trecho e embedding; se tiver dado pessoal, a API avisa (o front pode mostrar o aviso).
+10. **Conhecimento.** Documento enviado à base passa pelo `PiiRedactor` antes de virar trecho e embedding. Decisão da fatia 3: **CPF e cartão são sempre redigidos** (nunca viram trecho, nunca vão a modelo); telefone, e-mail e CNPJ ficam, porque costumam ser o contato da própria empresa. Com qualquer dado pessoal, o documento sai com `piiWarning` para o front avisar. Arquivo e trechos ficam cifrados.
 11. **Segredos.** Chaves de provedor de IA, tokens de bot e credenciais do Twilio ficam cifrados (`FieldCipher`) e nunca voltam inteiros para o front (só os 4 últimos caracteres).
 12. **Testes de privacidade são obrigatórios:** redator com casos reais e falsos positivos (CPF inválido não é CPF), cifra e índice cego, garantia de que o fake do `LLMProvider` nunca recebe dado pessoal, e de que logs capturados não têm o conteúdo.
 

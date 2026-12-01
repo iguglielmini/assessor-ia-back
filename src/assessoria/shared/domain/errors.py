@@ -58,6 +58,20 @@ class Conflict(DomainError):
     default_message = "Isso mudou enquanto você editava. Atualize e tente de novo."
 
 
+class UnsupportedMedia(DomainError):
+    """Tipo de arquivo que não aceitamos (415)."""
+
+    code = "unsupported_type"
+    default_message = "Esse tipo de arquivo não é aceito."
+
+
+class TooLarge(DomainError):
+    """Corpo ou arquivo acima do limite (413)."""
+
+    code = "too_large"
+    default_message = "O arquivo é grande demais."
+
+
 class RateLimited(DomainError):
     """Muitas requisições num intervalo curto (429)."""
 

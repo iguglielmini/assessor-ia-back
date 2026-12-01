@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from assessoria.config import Settings
-from assessoria.container import build_container
+from assessoria.container import Container, build_container
 from assessoria.main import create_app
 from assessoria.modules.ai.domain.models import ProviderId, ProviderKey
 from assessoria.modules.conversations.domain.models import HandoffReason, Mode
@@ -17,10 +17,13 @@ from tests.fakes import (
     FakeProvider,
     FakeRateSource,
     FixedClock,
+    KnowledgeStore,
     MemoryAgentsUnitOfWork,
     MemoryAiUnitOfWork,
     MemoryAuditLog,
     MemoryConversationUnitOfWork,
+    MemoryKnowledgeUnitOfWork,
+    MemoryReportsReader,
     MemoryStore,
     MemoryUnitOfWork,
     PlainHasher,
@@ -156,6 +159,8 @@ async def live(
         llm_providers=dict.fromkeys(ProviderId, llm),
         agents_uow=lambda: MemoryAgentsUnitOfWork(agents_store),
         rate_source=FakeRateSource(),
+        knowledge_uow=lambda: MemoryKnowledgeUnitOfWork(KnowledgeStore()),
+        reports_reader=MemoryReportsReader(chats, agents_store, ai, KnowledgeStore()),
     )
     app = create_app(container, settings)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
@@ -198,3 +203,44 @@ async def test_sem_chave_de_provedor_a_conversa_vai_para_a_fila(
     assert sent.json()["messages"][-1]["text"].startswith("Tive um problema para responder agora.")
     handoff = next(h for h in chats.handoffs.values() if h.note == "Falha ao consultar o modelo")
     assert handoff.reason is HandoffReason.NO_ANSWER
+
+
+# ---------- conhecimento nos assistentes (RAG) ----------
+
+
+async def test_assistente_responde_com_os_documentos_e_cita_a_fonte(
+    client: httpx.AsyncClient,
+    login: Login,
+    container: Container,
+    ai_store: AiStore,
+    agents_store: AgentsStore,
+    llm: FakeProvider,
+    clock: FixedClock,
+) -> None:
+    for provider in (ProviderId.ANTHROPIC, ProviderId.OPENAI):
+        ai_store.keys[("c_aurora", provider)] = ProviderKey("c_aurora", provider, "sk-x", clock.now())
+    await container.start()
+    await container.knowledge_queue.drain()
+
+    await login("marina")
+    res = await client.post(
+        "/agents/test",
+        json={"version": "draft", "history": [], "text": f"Parcela em quantas vezes no cartão? Meu CPF é {CPF}"},
+    )
+    [part] = res.json()["parts"]
+    assert part["agentName"] == "Vendas" and part["text"].startswith("Tênis Trilha Pro: R$ 349,90")
+    assert part["sources"] == [{"title": "Tabela de preços e numeração", "baseName": "Manual de produtos"}]
+    assert agents_store.runs[-1].cited_documents == ("d_precos",)
+    # O documento interno nunca chega ao modelo que responde, e o CPF da pergunta não chega a nenhum.
+    answering = " ".join(r.system + "".join(m.text for m in r.messages) for _, r in llm.calls)
+    assert "Combinado interno" not in answering
+    assert CPF not in llm.everything_received()
+
+
+async def test_assistente_nao_aceita_base_interna_nem_inexistente(client: httpx.AsyncClient, login: Login) -> None:
+    await login("marina")
+    internal = await client.post("/agents/specialists", json={**DRAFT, "baseIds": ["b_interno"]})
+    assert (internal.status_code, internal.json()["code"]) == (422, "internal_base")
+    assert "Interno da equipe" in internal.json()["message"]
+    missing = await client.put("/agents/specialists/a_vendas", json={**DRAFT, "name": "Vendas", "baseIds": ["b_x"]})
+    assert (missing.status_code, missing.json()["code"]) == (422, "base_not_found")

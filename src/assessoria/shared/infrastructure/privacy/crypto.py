@@ -61,6 +61,21 @@ class AesGcmFieldCipher:
             raise CipherError("não foi possível decifrar o campo") from exc
         return plain.decode()
 
+    def encrypt_bytes(self, data: bytes, *, context: str) -> bytes:
+        """Arquivos: `v1` + nonce + texto cifrado + tag, em bytes (sem o custo do base64)."""
+        nonce = os.urandom(_NONCE_BYTES)
+        return _VERSION.encode() + nonce + self._aead.encrypt(nonce, data, context.encode())
+
+    def decrypt_bytes(self, blob: bytes, *, context: str) -> bytes:
+        prefix = _VERSION.encode()
+        if not blob.startswith(prefix):
+            raise CipherError("formato de arquivo cifrado desconhecido")
+        raw = blob[len(prefix) :]
+        try:
+            return self._aead.decrypt(raw[:_NONCE_BYTES], raw[_NONCE_BYTES:], context.encode())
+        except (InvalidTag, ValueError) as exc:
+            raise CipherError("não foi possível decifrar o arquivo") from exc
+
 
 class HmacBlindIndex:
     def __init__(self, key: bytes) -> None:

@@ -111,6 +111,7 @@ class RunContext:
 class Source:
     title: str
     base_name: str
+    document_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +134,48 @@ class RunResult:
     handoff_label: str | None
     steps: int
     error: str | None = None
+
+    @property
+    def cited_documents(self) -> tuple[str, ...]:
+        ids = (s.document_id for p in self.parts for s in p.sources if s.document_id)
+        return tuple(dict.fromkeys(ids))
+
+
+@dataclass(frozen=True, slots=True)
+class Reference:
+    """Um trecho de documento encontrado para o especialista."""
+
+    document_id: str
+    title: str
+    base_name: str
+    text: str
+
+
+class KnowledgeSearch(Protocol):
+    """Busca nos documentos das bases do especialista. Implementado sobre o módulo de conhecimento."""
+
+    async def search(
+        self,
+        company_id: str,
+        base_ids: Sequence[str],
+        question: str,
+        *,
+        run_id: str,
+        conversation_id: str | None,
+        agent_id: str,
+    ) -> list[Reference]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class BaseInfo:
+    name: str
+    internal: bool
+
+
+class KnowledgeDirectory(Protocol):
+    """As bases da empresa, para conferir as bases de um especialista."""
+
+    async def bases(self, company_id: str) -> dict[str, BaseInfo]: ...
 
 
 class Orchestrator(Protocol):

@@ -166,7 +166,7 @@ def test_chave_precisa_de_32_bytes_em_base64() -> None:
 def test_producao_exige_chaves_diferentes() -> None:
     url = "postgresql+asyncpg://u:p@h/db"
     with pytest.raises(ValidationError, match="FIELD_CIPHER_KEY, BLIND_INDEX_KEY"):
-        Settings(environment="production", database_url=url)
+        Settings(_env_file=None, environment="production", database_url=url)  # sem ler o .env local
     same = generate_key()
     with pytest.raises(ValidationError, match="diferentes"):
         Settings(environment="production", database_url=url, field_cipher_key=same, blind_index_key=same)
@@ -213,3 +213,14 @@ def test_filtro_instalado_vale_para_qualquer_logger(caplog: pytest.LogCaptureFix
         logging.getLogger("qualquer.coisa").info("pedido do cpf %s", CPF)
     assert CPF not in caplog.text
     assert "[CPF_1]" in caplog.text
+
+
+def test_cifra_de_arquivos_amarra_o_conteudo_ao_documento() -> None:
+    cipher = AesGcmFieldCipher(decode_key(generate_key()))
+    blob = cipher.encrypt_bytes(b"%PDF-1.4 conteudo", context="document_files.data:d_1")
+    assert b"conteudo" not in blob and blob.startswith(b"v1")
+    assert cipher.decrypt_bytes(blob, context="document_files.data:d_1") == b"%PDF-1.4 conteudo"
+    with pytest.raises(CipherError):
+        cipher.decrypt_bytes(blob, context="document_files.data:d_2")  # copiado para outro documento
+    with pytest.raises(CipherError):
+        cipher.decrypt_bytes(b"v0" + blob[2:], context="document_files.data:d_1")

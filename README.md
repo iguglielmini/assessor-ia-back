@@ -12,7 +12,7 @@ cp .env.example .env
 make install     # dependências
 make db          # Postgres com pgvector em localhost:5432
 make migrate     # cria as tabelas
-make seed        # Aurora Calçados, pessoas, chat do site, conversas e agentes de demonstração
+make seed        # Aurora Calçados: pessoas, chat do site, conversas, agentes, bases e documentos
 make dev         # http://localhost:8000 (documentação em /docs)
 ```
 
@@ -51,11 +51,21 @@ As chaves ficam cifradas no banco e a tela só mostra os 4 últimos caracteres. 
 widget responde que vai chamar alguém e a conversa vai para a fila. Os testes nunca chamam um
 provedor de verdade.
 
+## Conhecimento
+
+O seed cria as bases da Aurora e documentos escritos (preços, frete, trocas, promoções). Ao subir, a API
+lê cada documento, divide em trechos e gera os vetores de busca. Para isso, a Aurora precisa de uma chave
+da **OpenAI ou do Gemini** (a Anthropic não tem embeddings); sem ela, o documento fica com erro e dá para
+reprocessar na tela depois de conectar. CPF e cartão nunca viram trecho.
+
 ## Chaves de privacidade
 
 Mensagens, nomes e identificadores dos clientes ficam cifrados no banco. Em produção, defina
 `FIELD_CIPHER_KEY` e `BLIND_INDEX_KEY` (diferentes entre si; veja o `.env.example` para gerar).
 Sem elas, a API não sobe em produção. Em desenvolvimento são usadas chaves fixas.
+
+**Atenção:** trocar essas chaves (ou passar a defini-las no `.env`) deixa ilegível o que já foi cifrado com as
+anteriores. Em desenvolvimento, recrie o banco e rode `make migrate` e `make seed` de novo.
 
 ## Comandos
 

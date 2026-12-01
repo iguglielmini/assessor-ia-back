@@ -17,6 +17,8 @@ from assessoria.shared.domain.errors import (
     NotAuthenticated,
     NotFound,
     RateLimited,
+    TooLarge,
+    UnsupportedMedia,
 )
 
 logger = logging.getLogger(__name__)
@@ -28,6 +30,8 @@ _STATUS: list[tuple[type[DomainError], int]] = [
     (NotFound, 404),
     (Conflict, 409),
     (RateLimited, 429),
+    (UnsupportedMedia, 415),
+    (TooLarge, 413),
 ]
 
 

@@ -341,9 +341,20 @@ class SqlHandoffRepository:
                 requested_by_name=handoff.requested_by_name,
                 assigned_to_user_id=handoff.assigned_to_user_id,
                 at=handoff.at,
+                taken_at=handoff.taken_at,
             )
         )
         await self._db.flush()
+
+    async def mark_taken(self, conversation_id: str, at: datetime) -> None:
+        pending = (
+            select(HandoffRow.id)
+            .where(HandoffRow.conversation_id == conversation_id, HandoffRow.taken_at.is_(None))
+            .order_by(HandoffRow.at.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        await self._db.execute(update(HandoffRow).where(HandoffRow.id == pending).values(taken_at=at))
 
     def _handoff(self, row: HandoffRow) -> Handoff:
         return Handoff(
@@ -357,6 +368,7 @@ class SqlHandoffRepository:
             requested_by_name=row.requested_by_name,
             assigned_to_user_id=row.assigned_to_user_id,
             at=row.at,
+            taken_at=row.taken_at,
         )
 
 

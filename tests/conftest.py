@@ -10,7 +10,7 @@ from assessoria.config import Settings
 from assessoria.container import Container, build_container
 from assessoria.main import create_app
 from assessoria.modules.ai.domain.models import ProviderId
-from assessoria.scripts.seed import seed, seed_agents, seed_conversations
+from assessoria.scripts.seed import seed, seed_agents, seed_conversations, seed_knowledge
 
 from .fakes import (
     AgentsStore,
@@ -18,11 +18,15 @@ from .fakes import (
     ConversationStore,
     FakeProvider,
     FakeRateSource,
+    FakeReader,
     FixedClock,
+    KnowledgeStore,
     MemoryAgentsUnitOfWork,
     MemoryAiUnitOfWork,
     MemoryAuditLog,
     MemoryConversationUnitOfWork,
+    MemoryKnowledgeUnitOfWork,
+    MemoryReportsReader,
     MemoryStore,
     MemoryUnitOfWork,
     PlainHasher,
@@ -103,6 +107,14 @@ async def agents_store(clock: FixedClock) -> AgentsStore:
 
 
 @pytest.fixture
+async def knowledge_store(clock: FixedClock) -> KnowledgeStore:
+    """Bases e documentos da Aurora, ainda não processados (como o seed deixa)."""
+    store = KnowledgeStore()
+    await seed_knowledge(lambda: MemoryKnowledgeUnitOfWork(store), clock.now())
+    return store
+
+
+@pytest.fixture
 def container(
     settings: Settings,
     store: MemoryStore,
@@ -114,6 +126,7 @@ def container(
     ai_store: AiStore,
     llm: FakeProvider,
     agents_store: AgentsStore,
+    knowledge_store: KnowledgeStore,
 ) -> Container:
     return build_container(
         settings,
@@ -129,6 +142,9 @@ def container(
         llm_providers=dict.fromkeys(ProviderId, llm),
         agents_uow=lambda: MemoryAgentsUnitOfWork(agents_store),
         rate_source=FakeRateSource(),
+        knowledge_uow=lambda: MemoryKnowledgeUnitOfWork(knowledge_store),
+        document_reader=FakeReader(),
+        reports_reader=MemoryReportsReader(chats, agents_store, ai_store, knowledge_store),
     )
 
 

@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     #: Cotação de reserva, usada só enquanto não houver nenhuma PTAX guardada (a do dia vem do Banco
     #: Central, em `exchange_rates`). Cada linha de `llm_usage` guarda a cotação usada.
     usd_brl_rate: Decimal = Decimal("5.50")
+    #: Endereço público desta API (os webhooks do Twilio e do Telegram apontam para cá).
+    public_api_url: str = "http://localhost:8000"
+
     #: Tempo máximo de cada chamada de modelo antes de tentar o modelo reserva.
     llm_timeout_seconds: float = 25.0
 

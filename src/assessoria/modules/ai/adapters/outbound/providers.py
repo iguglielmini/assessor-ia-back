@@ -12,8 +12,9 @@ Nenhum adaptador loga o conteúdo: só o código curto do erro sobe, como `Provi
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Literal
 
 import anthropic
@@ -24,7 +25,7 @@ from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from openai.types.chat import ChatCompletionMessageParam
 
-from assessoria.modules.ai.application.ports import KeyRejected, ProviderFailure
+from assessoria.modules.ai.application.ports import EmbedResult, KeyRejected, ProviderFailure
 from assessoria.shared.domain.llm import LlmRequest, LlmResult
 
 #: Modelos da Anthropic que aceitam a reserva no servidor quando recusam por segurança.
@@ -32,6 +33,18 @@ _SERVER_FALLBACK_MODELS = frozenset({"claude-opus-5-5", "claude-sonnet-5-5"})
 _SERVER_FALLBACK_BETA = "server-side-fallback-2026-07-01"
 #: Tempo para validar uma chave (uma listagem de modelos).
 KEY_CHECK_SECONDS = 15.0
+#: Vetores de busca: mesma dimensão nos dois provedores, para caber na mesma coluna do pgvector.
+EMBEDDING_DIMENSIONS = 1536
+OPENAI_EMBED_BATCH = 512
+GEMINI_EMBED_BATCH = 100
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _batches(items: Sequence[str], size: int) -> list[Sequence[str]]:
+    return [items[i : i + size] for i in range(0, len(items), size)]
 
 
 def _cached[C](factory: Callable[[str], C]) -> Callable[[str], C]:
@@ -91,10 +104,19 @@ class AnthropicProvider:
             output["format"] = {"type": "json_schema", "schema": request.schema}
         messages: list[BetaMessageParam] = []
         for m in request.messages:
-            if m.role == "user":
-                messages.append({"role": "user", "content": m.text})
-            else:
+            if m.role == "assistant":
                 messages.append({"role": "assistant", "content": m.text})
+            elif m.images:
+                blocks: list[Any] = [
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": i.media_type, "data": _b64(i.data)},
+                    }
+                    for i in m.images
+                ]
+                messages.append({"role": "user", "content": [*blocks, {"type": "text", "text": m.text}]})
+            else:
+                messages.append({"role": "user", "content": m.text})
         server_fallback = model_id in _SERVER_FALLBACK_MODELS
         fallbacks: Literal["default"] | anthropic.Omit = "default" if server_fallback else anthropic.omit
         try:
@@ -125,6 +147,10 @@ class AnthropicProvider:
             data=_parse(text, request),
             region=usage.inference_geo,
         )
+
+    async def embed(self, key: str, model_id: str, texts: Sequence[str], time_limit: float) -> EmbedResult:
+        # A Anthropic não tem modelo de embeddings; o catálogo nunca escolhe ela para essa etapa.
+        raise ProviderFailure("not_supported")
 
     async def check_key(self, key: str) -> None:
         try:
@@ -157,10 +183,16 @@ class OpenAIProvider:
     async def generate(self, key: str, model_id: str, request: LlmRequest, time_limit: float) -> LlmResult:
         messages: list[ChatCompletionMessageParam] = [{"role": "system", "content": request.system}]
         for m in request.messages:
-            if m.role == "user":
-                messages.append({"role": "user", "content": m.text})
-            else:
+            if m.role == "assistant":
                 messages.append({"role": "assistant", "content": m.text})
+            elif m.images:
+                parts: list[Any] = [
+                    {"type": "image_url", "image_url": {"url": f"data:{i.media_type};base64,{_b64(i.data)}"}}
+                    for i in m.images
+                ]
+                messages.append({"role": "user", "content": [*parts, {"type": "text", "text": m.text}]})
+            else:
+                messages.append({"role": "user", "content": m.text})
         extra: dict[str, Any] = {}
         if request.schema is not None:
             extra["response_format"] = {
@@ -193,6 +225,23 @@ class OpenAIProvider:
             data=_parse(text, request),
         )
 
+    async def embed(self, key: str, model_id: str, texts: Sequence[str], time_limit: float) -> EmbedResult:
+        vectors: list[tuple[float, ...]] = []
+        tokens = 0
+        try:
+            for batch in _batches(texts, OPENAI_EMBED_BATCH):
+                response = await _within(
+                    time_limit,
+                    self._client(key).embeddings.create(
+                        model=model_id, input=list(batch), dimensions=EMBEDDING_DIMENSIONS
+                    ),
+                )
+                vectors += [tuple(item.embedding) for item in sorted(response.data, key=lambda d: d.index)]
+                tokens += response.usage.prompt_tokens
+        except openai.APIError as error:
+            raise ProviderFailure(_openai_kind(error)) from None
+        return EmbedResult(tuple(vectors), tokens)
+
     async def check_key(self, key: str) -> None:
         try:
             await _within(KEY_CHECK_SECONDS, self._client(key).models.list())
@@ -223,7 +272,13 @@ class GeminiProvider:
 
     async def generate(self, key: str, model_id: str, request: LlmRequest, time_limit: float) -> LlmResult:
         contents = [
-            genai_types.Content(role=_GEMINI_ROLE[m.role], parts=[genai_types.Part(text=m.text)])
+            genai_types.Content(
+                role=_GEMINI_ROLE[m.role],
+                parts=[
+                    *(genai_types.Part.from_bytes(data=i.data, mime_type=i.media_type) for i in m.images),
+                    genai_types.Part(text=m.text),
+                ],
+            )
             for m in request.messages
         ]
         config = genai_types.GenerateContentConfig(
@@ -254,6 +309,27 @@ class GeminiProvider:
             output_tokens=output_tokens,
             data=_parse(text, request),
         )
+
+    async def embed(self, key: str, model_id: str, texts: Sequence[str], time_limit: float) -> EmbedResult:
+        vectors: list[tuple[float, ...]] = []
+        config = genai_types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIMENSIONS)
+        try:
+            for batch in _batches(texts, GEMINI_EMBED_BATCH):
+                response = await _within(
+                    time_limit,
+                    self._client(key).aio.models.embed_content(
+                        model=model_id,
+                        contents=[genai_types.Content(parts=[genai_types.Part(text=t)]) for t in batch],
+                        config=config,
+                    ),
+                )
+                vectors += [tuple(e.values or ()) for e in response.embeddings or []]
+        except genai_errors.APIError as error:
+            raise ProviderFailure(_gemini_kind(error)) from None
+        if len(vectors) != len(texts):
+            raise ProviderFailure("invalid_output")
+        # O Gemini não informa os tokens de embedding: estima por caracteres (~4 por token).
+        return EmbedResult(tuple(vectors), sum(len(t) for t in texts) // 4)
 
     async def check_key(self, key: str) -> None:
         try:

@@ -193,3 +193,5 @@ class AgentRun:
     latency_ms: int
     created_at: datetime
     error: str | None = None
+    #: Documentos citados nas respostas (só os ids), para o Painel mostrar os mais usados.
+    cited_documents: tuple[str, ...] = ()

@@ -22,6 +22,12 @@ class ProviderFailure(Exception):
         super().__init__(kind)
 
 
+@dataclass(frozen=True, slots=True)
+class EmbedResult:
+    vectors: tuple[tuple[float, ...], ...]
+    input_tokens: int
+
+
 class KeyRejected(Exception):
     """O provedor recusou a chave (revogada, digitada errado ou sem permissão)."""
 
@@ -31,6 +37,10 @@ class LLMProvider(Protocol):
 
     async def generate(self, key: str, model_id: str, request: LlmRequest, time_limit: float) -> LlmResult:
         """Levanta `ProviderFailure` em erro, tempo esgotado ou recusa do modelo."""
+        ...
+
+    async def embed(self, key: str, model_id: str, texts: Sequence[str], time_limit: float) -> EmbedResult:
+        """Vetores de 1536 dimensões, um por texto. Levanta `ProviderFailure` em erro."""
         ...
 
     async def check_key(self, key: str) -> None:
@@ -117,6 +127,12 @@ class ConversationCounts:
     total: int
     #: Sem nenhum transbordo: a IA resolveu sozinha.
     resolved_by_ai: int
+
+
+class EmbeddingsListener(Protocol):
+    """Avisado quando o modelo de embeddings muda: os documentos precisam ser lidos de novo."""
+
+    async def embeddings_changed(self, company_id: str) -> None: ...
 
 
 class ConversationStats(Protocol):

@@ -1,0 +1,159 @@
+"""Painel no Postgres de verdade: o leitor SQL sobre conversas, transbordos, execuções e uso de IA.
+
+Roda quando TEST_DATABASE_URL aponta para um banco descartável. Sem ela, pula.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from assessoria.config import Settings
+from assessoria.modules.agents.adapters.outbound.persistence.sqlalchemy import SqlAgentsUnitOfWork
+from assessoria.modules.agents.domain.models import AgentRun, IntentScore, Outcome
+from assessoria.modules.ai.adapters.outbound.persistence.sqlalchemy import SqlAiUnitOfWork
+from assessoria.modules.ai.domain.models import LlmUsage, ProviderId
+from assessoria.modules.conversations.adapters.outbound.persistence.sqlalchemy import SqlConversationUnitOfWork
+from assessoria.modules.conversations.domain.models import Handoff, HandoffOrigin, HandoffReason
+from assessoria.modules.identity.adapters.outbound.persistence.sqlalchemy import SqlUnitOfWork
+from assessoria.modules.identity.adapters.outbound.security import Argon2PasswordHasher
+from assessoria.modules.knowledge.adapters.outbound.persistence.sqlalchemy import SqlKnowledgeUnitOfWork
+from assessoria.modules.reports.adapters.outbound.sql_reader import SqlReportsReader
+from assessoria.scripts.seed import seed, seed_agents, seed_conversations, seed_knowledge
+from assessoria.shared.domain.llm import Stage
+from assessoria.shared.infrastructure.db import make_engine, make_session_factory
+from assessoria.shared.infrastructure.privacy.crypto import AesGcmFieldCipher, HmacBlindIndex
+
+from .test_postgres import TABLES, _alembic
+
+URL = os.environ.get("TEST_DATABASE_URL")
+pytestmark = pytest.mark.skipif(not URL, reason="defina TEST_DATABASE_URL para rodar contra o Postgres")
+
+SETTINGS = Settings(_env_file=None, environment="test", database_url=URL or "postgresql+asyncpg://unused/unused")
+CIPHER = AesGcmFieldCipher(SETTINGS.cipher_key)
+INDEX = HmacBlindIndex(SETTINGS.index_key)
+NOW = datetime(2026, 12, 1, 12, tzinfo=UTC)
+START, END = NOW - timedelta(days=1), NOW + timedelta(days=1)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def migrated() -> None:
+    _alembic("downgrade", "base")
+    _alembic("upgrade", "head")
+
+
+@pytest.fixture
+async def sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    assert URL
+    engine = make_engine(URL)
+    async with engine.begin() as conn:
+        await conn.execute(text(f"TRUNCATE {TABLES} CASCADE"))
+    factory = make_session_factory(engine)
+    await seed(lambda: SqlUnitOfWork(factory), Argon2PasswordHasher())
+    await seed_conversations(lambda: SqlConversationUnitOfWork(factory, CIPHER, INDEX), NOW)
+    await seed_agents(lambda: SqlAgentsUnitOfWork(factory), NOW)
+    await seed_knowledge(lambda: SqlKnowledgeUnitOfWork(factory, CIPHER), NOW)
+    yield factory
+    await engine.dispose()
+
+
+def _run(conversation: str | None, latency: int, **kw: object) -> AgentRun:
+    fields: dict[str, object] = {
+        "id": f"r_{latency}",
+        "company_id": "c_aurora",
+        "conversation_id": conversation,
+        "version": 1,
+        "is_test": False,
+        "outcome": Outcome.ANSWERED,
+        "handoff": None,
+        "intents": (IntentScore("a_vendas", "Vendas", 0.9, True), IntentScore("a_trocas", "Trocas", 0.1, False)),
+        "steps": 3,
+        "latency_ms": latency,
+        "created_at": NOW - timedelta(minutes=5),
+    } | kw
+    return AgentRun(**fields)  # type: ignore[arg-type]
+
+
+async def test_leitor_do_painel(sessions: async_sessionmaker[AsyncSession]) -> None:
+    def chats() -> SqlConversationUnitOfWork:
+        return SqlConversationUnitOfWork(sessions, CIPHER, INDEX)
+
+    async with chats() as uow:
+        # João não achou resposta (transbordo automático), e depois Carlos assume a fila da Larissa.
+        await uow.handoffs.add(
+            Handoff(
+                "h_joao",
+                "c_joao",
+                "c_aurora",
+                HandoffOrigin.AUTO,
+                HandoffReason.NO_ANSWER,
+                None,
+                None,
+                None,
+                None,
+                NOW - timedelta(minutes=4),
+            )
+        )
+        await uow.handoffs.mark_taken("c_larissa", NOW)
+        await uow.handoffs.mark_taken("c_larissa", NOW + timedelta(hours=1))  # já assumido: não muda
+        await uow.commit()
+    async with SqlAgentsUnitOfWork(sessions) as agents:
+        await agents.runs.add(_run("c_joao", 1200, cited_documents=("d_precos",)))
+        await agents.runs.add(_run("c_rafael", 2500, error="model_unavailable", outcome=Outcome.HANDOFF))
+        await agents.runs.add(_run(None, 9999, is_test=True))
+        await agents.commit()
+    async with SqlAiUnitOfWork(sessions, CIPHER) as ai:
+        await ai.usage.add(
+            LlmUsage(
+                "lu_1",
+                "c_aurora",
+                Stage.SPECIALISTS,
+                ProviderId.ANTHROPIC,
+                "claude-opus-5-5",
+                1000,
+                200,
+                900,
+                False,
+                Decimal("0.01"),
+                "2026-12-01",
+                Decimal("5.5"),
+                NOW - timedelta(minutes=5),
+                agent_id="a_vendas",
+            )
+        )
+        await ai.commit()
+
+    reader = SqlReportsReader(sessions, chats)
+    conversations = {c.id: c for c in await reader.conversations("c_aurora", START, END)}
+    assert set(conversations) == {"c_joao", "c_larissa", "c_rafael"}
+    assert conversations["c_joao"].handed_off and conversations["c_joao"].channel == "telegram"
+    assert await reader.conversations("c_aurora", END, END + timedelta(days=1)) == []
+
+    open_ = sorted((o.mode, o.waiting_since) for o in await reader.open_conversations("c_aurora"))
+    assert [m for m, _ in open_] == ["bot", "human", "queue"]
+
+    handoffs = {h.conversation_id: h for h in await reader.handoffs("c_aurora", START, END)}
+    assert handoffs["c_larissa"].taken_at == NOW and handoffs["c_rafael"].origin == "manual"
+
+    runs = await reader.runs("c_aurora", START, END)
+    assert sorted(r.latency_ms for r in runs) == [1200, 2500]  # sem o simulador
+    joao = next(r for r in runs if r.conversation_id == "c_joao")
+    assert joao.agents == ("a_vendas",) and joao.cited_documents == ("d_precos",) and joao.answered
+    assert next(r for r in runs if r.conversation_id == "c_rafael").failed
+
+    assert await reader.tokens_by_agent("c_aurora", START, END) == {"a_vendas": 1200}
+    version, agents = await reader.published_agents("c_aurora")
+    assert version == 1 and [a.id for a in agents] == ["a_vendas", "a_trocas"]
+    assert await reader.published_agents("c_outra") == (0, [])
+    docs = await reader.documents(["d_precos", "d_nada"])
+    assert docs["d_precos"].title == "Tabela de preços e numeração" and "d_nada" not in docs
+    assert await reader.documents([]) == {}
+
+    [question] = await reader.unanswered("c_aurora", START, END)
+    assert question.text.startswith("Já mandei o número três vezes")  # a última do cliente antes do transbordo

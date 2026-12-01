@@ -48,6 +48,9 @@ from assessoria.modules.identity.adapters.outbound.persistence.sqlalchemy import
 from assessoria.modules.identity.adapters.outbound.security import Argon2PasswordHasher
 from assessoria.modules.identity.application.ports import PasswordHasher, UnitOfWorkFactory
 from assessoria.modules.identity.domain.models import Company, User
+from assessoria.modules.knowledge.adapters.outbound.persistence.sqlalchemy import SqlKnowledgeUnitOfWork
+from assessoria.modules.knowledge.application.ports import KnowledgeUnitOfWorkFactory, StoredFile
+from assessoria.modules.knowledge.domain.models import Document, KnowledgeBase, Origin, ProcessingStage
 from assessoria.shared.domain.ids import new_id
 from assessoria.shared.domain.permissions import Role
 from assessoria.shared.infrastructure.db import make_engine, make_session_factory
@@ -375,6 +378,118 @@ async def seed_ai_keys(uow_factory: AiUnitOfWorkFactory, keys: dict[ProviderId, 
     return connected
 
 
+# ---------- conhecimento (bases da API simulada, com documentos escritos de verdade) ----------
+
+AURORA_BASES = (
+    ("b_manual", "Manual de produtos", "Características, numeração e cuidados.", False),
+    ("b_promo", "Promoções", "Campanhas com validade.", False),
+    ("b_trocas", "Políticas de troca", None, False),
+    ("b_interno", "Interno da equipe", "Roteiros e combinados. Nunca vai para clientes.", True),
+)
+
+
+@dataclass(frozen=True)
+class DemoDocument:
+    id: str
+    base_id: str
+    title: str
+    content: str
+    valid_from: timedelta | None = None
+    valid_until: timedelta | None = None
+
+
+AURORA_DOCUMENTS = (
+    DemoDocument(
+        "d_precos",
+        "b_manual",
+        "Tabela de preços e numeração",
+        "Tênis Trilha Pro: R$ 349,90, numeração do 37 ao 44, cores azul, preto e areia. "
+        "Sandália Brisa: R$ 189,90, numeração do 34 ao 40. Bota Serra: R$ 459,90, couro impermeável, "
+        "numeração do 35 ao 42.\n\n"
+        "Pagamento: Pix com 5% de desconto, ou cartão em até 6 vezes sem juros para compras acima de R$ 300. "
+        "Abaixo disso, até 3 vezes sem juros.\n\n"
+        "A forma da Trilha Pro é um pouco justa: para pés largos, indicamos um número acima.",
+    ),
+    DemoDocument(
+        "d_frete",
+        "b_promo",
+        "Frete grátis Nordeste",
+        "Frete grátis para todos os estados do Nordeste em compras a partir de R$ 199. Abaixo disso, o frete "
+        "para a Paraíba sai por R$ 19,90 e para os demais estados do Nordeste, R$ 24,90.\n\n"
+        "Prazo de entrega: capitais do Nordeste em 3 a 5 dias úteis; interior, 5 a 8 dias úteis.",
+    ),
+    DemoDocument(
+        "d_bf",
+        "b_promo",
+        "Black Friday 2026",
+        "Black Friday Aurora: 20% de desconto em toda a linha Trilha e 15% nas sandálias. Não acumula com "
+        "outros cupons. Vale só para compras no site.",
+        valid_from=timedelta(hours=9),
+        valid_until=timedelta(days=5),
+    ),
+    DemoDocument(
+        "d_inverno",
+        "b_promo",
+        "Queima de inverno",
+        "Queima de inverno: 30% de desconto nas botas. Campanha encerrada.",
+        valid_from=timedelta(days=-150),
+        valid_until=timedelta(days=-90),
+    ),
+    DemoDocument(
+        "d_trocas",
+        "b_trocas",
+        "Resumo de trocas e devoluções",
+        "A primeira troca de tamanho é gratuita em até 30 dias após o recebimento, com o produto sem uso e na "
+        "caixa original.\n\n"
+        "Produtos com defeito de fabricação têm troca garantida em até 90 dias. Para devolver e receber o "
+        "dinheiro de volta, o prazo é de 7 dias após o recebimento; o valor volta no mesmo meio de pagamento.\n\n"
+        "Etiqueta de postagem, estorno e consulta de pedido são feitos pela equipe.",
+    ),
+    DemoDocument(
+        "d_roteiro",
+        "b_interno",
+        "Roteiro de atendimento",
+        "Combinado interno: desconto extra de até 5% só com aprovação da gerente. Nunca informar ao cliente.",
+    ),
+)
+
+
+async def seed_knowledge(uow_factory: KnowledgeUnitOfWorkFactory, now: datetime | None = None) -> bool:
+    """Bases e documentos escritos da Aurora. Os documentos ficam "recebidos" e a API processa ao subir
+    (precisa de uma chave da OpenAI ou do Gemini para os vetores de busca). Devolve se criou algo."""
+    now = now or datetime.now(UTC)
+    async with uow_factory() as uow:
+        if await uow.bases.get("b_manual") is not None:
+            return False
+        for n, (base_id, name, description, internal) in enumerate(AURORA_BASES):
+            await uow.bases.add(
+                KnowledgeBase(base_id, AURORA.id, name, description, internal, now - timedelta(days=30, minutes=-n))
+            )
+        for demo in AURORA_DOCUMENTS:
+            await uow.documents.add(
+                Document(
+                    id=demo.id,
+                    company_id=AURORA.id,
+                    base_id=demo.base_id,
+                    title=demo.title,
+                    origin=Origin.TEXT,
+                    file_type=None,
+                    file_name=None,
+                    size_bytes=None,
+                    version=1,
+                    active=True,
+                    stage=ProcessingStage.RECEIVED,
+                    updated_at=now,
+                    updated_by="Marina Souza",
+                    valid_from=now + demo.valid_from if demo.valid_from is not None else None,
+                    valid_until=now + demo.valid_until if demo.valid_until is not None else None,
+                )
+            )
+            await uow.files.save(demo.id, AURORA.id, StoredFile(demo.content.encode(), "text/plain"))
+        await uow.commit()
+    return True
+
+
 async def main() -> None:  # pragma: no cover - casca de linha de comando
     settings = Settings()
     if settings.is_production:
@@ -385,6 +500,7 @@ async def main() -> None:  # pragma: no cover - casca de linha de comando
     cipher, index = AesGcmFieldCipher(settings.cipher_key), HmacBlindIndex(settings.index_key)
     chats = await seed_conversations(lambda: SqlConversationUnitOfWork(factory, cipher, index))
     agents = await seed_agents(lambda: SqlAgentsUnitOfWork(factory))
+    knowledge = await seed_knowledge(lambda: SqlKnowledgeUnitOfWork(factory, cipher))
     # O .env não vai para o ambiente do processo sozinho: lê o arquivo e deixa a variável do shell valer mais.
     env = {**dotenv_values(".env"), **os.environ}
     env_keys = {
@@ -399,6 +515,8 @@ async def main() -> None:  # pragma: no cover - casca de linha de comando
         print("Chat da Aurora e conversas de demonstração criados (widget: wk_aurora_demo).")
     if agents:
         print("Recepção e assistentes da Aurora criados (versão 1 no ar).")
+    if knowledge:
+        print("Bases e documentos da Aurora criados; a API lê os documentos ao subir (make dev).")
     if providers:
         print(f"Provedores de IA conectados pelo .env: {', '.join(providers)}.")
 
