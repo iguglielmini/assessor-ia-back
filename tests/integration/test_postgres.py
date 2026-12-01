@@ -24,6 +24,12 @@ from assessoria.scripts.seed import seed
 from assessoria.shared.infrastructure.db import make_engine, make_session_factory
 
 URL = os.environ.get("TEST_DATABASE_URL")
+# TRUNCATE não dispara o gatilho de linha da auditoria: só os testes limpam a tabela assim.
+TABLES = (
+    "companies, users, sessions, audit_events, chat_settings, contacts, widget_sessions, "
+    "conversations, messages, handoffs, ai_provider_keys, ai_stages, ai_budgets, llm_usage, "
+    "agent_router_drafts, agent_specialists, agent_publications, agent_runs, exchange_rates"
+)
 pytestmark = pytest.mark.skipif(not URL, reason="defina TEST_DATABASE_URL para rodar contra o Postgres")
 
 
@@ -47,7 +53,7 @@ async def factory() -> AsyncIterator[object]:
     assert URL
     engine = make_engine(URL)
     async with engine.begin() as conn:
-        await conn.execute(text("TRUNCATE companies, users, sessions CASCADE"))
+        await conn.execute(text(f"TRUNCATE {TABLES} CASCADE"))
     sf = make_session_factory(engine)
     await seed(lambda: SqlUnitOfWork(sf), Argon2PasswordHasher())
     yield lambda: SqlUnitOfWork(sf)

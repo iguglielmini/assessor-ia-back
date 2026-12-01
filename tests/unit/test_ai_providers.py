@@ -1,0 +1,248 @@
+"""Adaptadores dos provedores, com clientes falsos no lugar dos SDKs (nenhum teste sai para a rede).
+
+Confere o formato do pedido (saída estruturada, esforço, reserva no servidor), a leitura de tokens
+e a tradução de cada erro do SDK para um código curto, sem texto.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any
+
+import anthropic
+import httpx2
+import openai
+import pytest
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
+
+from assessoria.modules.ai.adapters.outbound import providers
+from assessoria.modules.ai.adapters.outbound.providers import AnthropicProvider, GeminiProvider, OpenAIProvider
+from assessoria.modules.ai.application.ports import KeyRejected, ProviderFailure
+from assessoria.shared.domain.llm import Effort, LlmMessage, LlmRequest
+
+SCHEMA = {
+    "type": "object",
+    "properties": {"ok": {"type": "boolean"}},
+    "required": ["ok"],
+    "additionalProperties": False,
+}
+CHAT = LlmRequest("Sistema", (LlmMessage("user", "Oi"), LlmMessage("assistant", "Olá!"), LlmMessage("user", "Prazo?")))
+JSON = LlmRequest("Sistema", (LlmMessage("user", "Oi"),), schema=SCHEMA, effort=Effort.MEDIUM)
+REQ = httpx2.Request("POST", "https://provedor.test")
+
+
+def _status(cls: type[Exception], code: int) -> Exception:
+    return cls("erro", response=httpx2.Response(code, request=REQ), body=None)  # type: ignore[call-arg]
+
+
+class Recorder:
+    """Uma função assíncrona que guarda os argumentos e devolve (ou levanta) o que foi combinado."""
+
+    def __init__(self, result: object = None) -> None:
+        self.result = result
+        self.kwargs: dict[str, Any] = {}
+
+    async def __call__(self, **kwargs: Any) -> object:
+        self.kwargs = kwargs
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+
+# ---------- Anthropic ----------
+
+
+def _claude(text: str, stop: str = "end_turn") -> SimpleNamespace:
+    usage = SimpleNamespace(input_tokens=120, cache_read_input_tokens=30, output_tokens=15, inference_geo="us")
+    return SimpleNamespace(stop_reason=stop, content=[SimpleNamespace(type="text", text=text)], usage=usage)
+
+
+def _anthropic(create: Recorder, models: Recorder | None = None) -> Callable[[str], Any]:
+    client = SimpleNamespace(
+        beta=SimpleNamespace(messages=SimpleNamespace(create=create)),
+        models=SimpleNamespace(list=models or Recorder()),
+    )
+    return lambda key: client
+
+
+async def test_anthropic_pede_saida_estruturada_e_reserva_no_servidor() -> None:
+    create = Recorder(_claude('{"ok": true}'))
+    result = await AnthropicProvider(_anthropic(create)).generate("k", "claude-opus-5-5", JSON, 5)
+    assert result.data == {"ok": True}
+    assert (result.input_tokens, result.output_tokens, result.region) == (150, 15, "us")
+    sent = create.kwargs
+    assert sent["output_config"] == {"effort": "medium", "format": {"type": "json_schema", "schema": SCHEMA}}
+    assert sent["fallbacks"] == "default" and sent["betas"] == ["server-side-fallback-2026-07-01"]
+    assert sent["system"] == "Sistema" and sent["messages"] == [{"role": "user", "content": "Oi"}]
+
+    await AnthropicProvider(_anthropic(create)).generate("k", "claude-haiku-5-5", CHAT, 5)
+    assert create.kwargs["fallbacks"] is anthropic.omit and "format" not in create.kwargs["output_config"]
+    assert [m["role"] for m in create.kwargs["messages"]] == ["user", "assistant", "user"]
+
+
+@pytest.mark.parametrize(
+    ("result", "kind"),
+    [
+        (_claude("", "refusal"), "refused"),
+        (_claude("{", "max_tokens"), "truncated"),
+        (_claude("não é json"), "invalid_output"),
+        (_claude("[1, 2]"), "invalid_output"),
+        (anthropic.APITimeoutError(request=REQ), "timeout"),
+        (anthropic.APIConnectionError(request=REQ), "connection_error"),
+        (_status(anthropic.RateLimitError, 429), "rate_limited"),
+        (_status(anthropic.AuthenticationError, 401), "auth_failed"),
+        (_status(anthropic.InternalServerError, 500), "provider_error"),
+    ],
+)
+async def test_anthropic_traduz_falhas(result: object, kind: str) -> None:
+    with pytest.raises(ProviderFailure) as failure:
+        await AnthropicProvider(_anthropic(Recorder(result))).generate("k", "claude-opus-5-5", JSON, 5)
+    assert failure.value.kind == kind
+
+
+async def test_anthropic_valida_chave() -> None:
+    def provider(models: Recorder) -> AnthropicProvider:
+        return AnthropicProvider(_anthropic(Recorder(), models))
+
+    await provider(Recorder([])).check_key("k")
+    with pytest.raises(KeyRejected):
+        await provider(Recorder(_status(anthropic.AuthenticationError, 401))).check_key("k")
+    with pytest.raises(ProviderFailure):
+        await provider(Recorder(_status(anthropic.InternalServerError, 503))).check_key("k")
+
+
+async def test_tempo_esgotado_vira_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def slow(**kwargs: Any) -> None:
+        await asyncio.sleep(1)
+
+    with pytest.raises(ProviderFailure) as failure:
+        await AnthropicProvider(_anthropic(slow)).generate("k", "claude-opus-5-5", CHAT, 0.01)  # type: ignore[arg-type]
+    assert failure.value.kind == "timeout"
+
+
+def test_um_cliente_por_chave() -> None:
+    made: list[str] = []
+    get = providers._cached(lambda key: made.append(key) or key)
+    assert get("a") == get("a") == "a" and get("b") == "b"
+    assert made == ["a", "b"]
+
+
+# ---------- OpenAI ----------
+
+
+def _gpt(text: str | None, finish: str = "stop", refusal: str | None = None, usage: bool = True) -> SimpleNamespace:
+    message = SimpleNamespace(content=text, refusal=refusal)
+    tokens = SimpleNamespace(prompt_tokens=200, completion_tokens=40) if usage else None
+    return SimpleNamespace(choices=[SimpleNamespace(finish_reason=finish, message=message)], usage=tokens)
+
+
+def _openai(create: Recorder, models: Recorder | None = None) -> Callable[[str], Any]:
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+        models=SimpleNamespace(list=models or Recorder()),
+    )
+    return lambda key: client
+
+
+async def test_openai_usa_structured_outputs_estrito() -> None:
+    create = Recorder(_gpt('{"ok": false}'))
+    result = await OpenAIProvider(_openai(create)).generate("k", "gpt-6.2-sol", JSON, 5)
+    assert result.data == {"ok": False} and (result.input_tokens, result.output_tokens) == (200, 40)
+    sent = create.kwargs
+    assert sent["response_format"]["json_schema"] == {"name": "resposta", "schema": SCHEMA, "strict": True}
+    assert sent["messages"][0] == {"role": "system", "content": "Sistema"}
+
+    create.result = _gpt(None, usage=False)
+    plain = await OpenAIProvider(_openai(create)).generate("k", "gpt-6.2-sol", CHAT, 5)
+    assert (plain.text, plain.input_tokens, plain.data) == ("", 0, None)
+    assert "response_format" not in create.kwargs
+    assert [m["role"] for m in create.kwargs["messages"]] == ["system", "user", "assistant", "user"]
+
+
+@pytest.mark.parametrize(
+    ("result", "kind"),
+    [
+        (_gpt("", "content_filter"), "refused"),
+        (_gpt("", refusal="não posso"), "refused"),
+        (_gpt("{", "length"), "truncated"),
+        (openai.APITimeoutError(request=REQ), "timeout"),
+        (openai.APIConnectionError(request=REQ), "connection_error"),
+        (_status(openai.RateLimitError, 429), "rate_limited"),
+        (_status(openai.PermissionDeniedError, 403), "auth_failed"),
+        (_status(openai.InternalServerError, 500), "provider_error"),
+    ],
+)
+async def test_openai_traduz_falhas(result: object, kind: str) -> None:
+    with pytest.raises(ProviderFailure) as failure:
+        await OpenAIProvider(_openai(Recorder(result))).generate("k", "gpt-6.2-sol", JSON, 5)
+    assert failure.value.kind == kind
+
+
+async def test_openai_valida_chave() -> None:
+    await OpenAIProvider(_openai(Recorder(), Recorder([]))).check_key("k")
+    with pytest.raises(KeyRejected):
+        await OpenAIProvider(_openai(Recorder(), Recorder(_status(openai.AuthenticationError, 401)))).check_key("k")
+    with pytest.raises(ProviderFailure):
+        await OpenAIProvider(_openai(Recorder(), Recorder(openai.APIConnectionError(request=REQ)))).check_key("k")
+
+
+# ---------- Gemini ----------
+
+
+def _gemini_response(text: str, finish: genai_types.FinishReason | None = genai_types.FinishReason.STOP) -> Any:
+    candidates = [SimpleNamespace(finish_reason=finish)] if finish is not None else []
+    usage = SimpleNamespace(prompt_token_count=80, candidates_token_count=10, thoughts_token_count=5)
+    return SimpleNamespace(candidates=candidates, text=text, usage_metadata=usage)
+
+
+def _gemini(generate: Recorder, models: Recorder | None = None) -> Callable[[str], Any]:
+    aio = SimpleNamespace(models=SimpleNamespace(generate_content=generate, list=models or Recorder()))
+    client = SimpleNamespace(aio=aio)
+    return lambda key: client
+
+
+async def test_gemini_pede_json_com_schema() -> None:
+    generate = Recorder(_gemini_response('{"ok": true}'))
+    result = await GeminiProvider(_gemini(generate)).generate("k", "gemini-3.8-flash", JSON, 5)
+    assert result.data == {"ok": True} and (result.input_tokens, result.output_tokens) == (80, 15)
+    config = generate.kwargs["config"]
+    assert config.response_json_schema == SCHEMA and config.response_mime_type == "application/json"
+    assert config.system_instruction == "Sistema"
+
+    generate.result = SimpleNamespace(
+        candidates=[SimpleNamespace(finish_reason=genai_types.FinishReason.STOP)], text=None, usage_metadata=None
+    )
+    plain = await GeminiProvider(_gemini(generate)).generate("k", "gemini-3.8-flash", CHAT, 5)
+    assert (plain.text, plain.output_tokens) == ("", 0)
+    assert [c.role for c in generate.kwargs["contents"]] == ["user", "model", "user"]
+    assert generate.kwargs["config"].response_mime_type is None
+
+
+@pytest.mark.parametrize(
+    ("result", "kind"),
+    [
+        (_gemini_response("", genai_types.FinishReason.SAFETY), "refused"),
+        (_gemini_response("", None), "refused"),
+        (_gemini_response("{", genai_types.FinishReason.MAX_TOKENS), "truncated"),
+        (genai_errors.ClientError(429, {}), "rate_limited"),
+        (genai_errors.ClientError(403, {}), "auth_failed"),
+        (genai_errors.ServerError(500, {}), "provider_error"),
+    ],
+)
+async def test_gemini_traduz_falhas(result: object, kind: str) -> None:
+    with pytest.raises(ProviderFailure) as failure:
+        await GeminiProvider(_gemini(Recorder(result))).generate("k", "gemini-3.8-flash", JSON, 5)
+    assert failure.value.kind == kind
+
+
+async def test_gemini_valida_chave() -> None:
+    await GeminiProvider(_gemini(Recorder(), Recorder([]))).check_key("k")
+    for code in (400, 401, 403):
+        with pytest.raises(KeyRejected):
+            await GeminiProvider(_gemini(Recorder(), Recorder(genai_errors.ClientError(code, {})))).check_key("k")
+    for error in (genai_errors.ClientError(429, {}), genai_errors.ServerError(503, {})):
+        with pytest.raises(ProviderFailure):
+            await GeminiProvider(_gemini(Recorder(), Recorder(error))).check_key("k")

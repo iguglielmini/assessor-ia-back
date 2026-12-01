@@ -1,0 +1,294 @@
+"""Casos de uso do lado do cliente: o chat que a empresa coloca no próprio site (widget).
+
+O mesmo `receive` vai atender o Telegram e o WhatsApp na fatia de canais: muda só quem entrega
+a mensagem, não a regra.
+
+Privacidade:
+- o visitante é identificado por um id aleatório, cifrado e com índice cego como os telefones;
+- na primeira mensagem, o assistente manda o aviso de privacidade, e o envio fica registrado;
+- o agente só recebe texto redigido (`PiiRedactor`); os marcadores são desfeitos aqui, depois.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+
+from assessoria.shared.domain.errors import InvalidInput, NotAuthenticated, NotFound
+from assessoria.shared.domain.ids import new_id
+from assessoria.shared.domain.ports import Clock, TokenGenerator
+from assessoria.shared.domain.privacy import PiiRedactor
+
+from ..domain.models import (
+    HANDOFF_REASON_LABELS,
+    MAX_MESSAGE_LENGTH,
+    Author,
+    Channel,
+    ChatSettings,
+    Contact,
+    Conversation,
+    Handoff,
+    HandoffOrigin,
+    Message,
+    Mode,
+    WidgetSession,
+)
+from .common import Stamper, new_message, not_before
+from .ports import (
+    AgentInput,
+    AgentReply,
+    AgentRuntime,
+    ConversationUnitOfWork,
+    ConversationUnitOfWorkFactory,
+    TurnMessage,
+)
+
+#: Quantas mensagens anteriores o agente recebe de contexto.
+HISTORY_SIZE = 20
+DEFAULT_VISITOR_NAME = "Visitante do site"
+PRIVACY_NOTICE_LABEL = "Aviso de privacidade"
+
+
+@dataclass(frozen=True, slots=True)
+class WidgetStart:
+    #: Token cru: vai só para o navegador do visitante. O banco guarda o hash.
+    token: str
+    assistant_name: str
+
+
+class CustomerChatService:
+    def __init__(
+        self,
+        uow: ConversationUnitOfWorkFactory,
+        agent: AgentRuntime,
+        redactor: PiiRedactor,
+        tokens: TokenGenerator,
+        clock: Clock,
+        session_ttl: timedelta,
+    ) -> None:
+        self._uow = uow
+        self._agent = agent
+        self._redactor = redactor
+        self._tokens = tokens
+        self._clock = clock
+        self._ttl = session_ttl
+
+    async def widget_settings(self, widget_key: str) -> ChatSettings | None:
+        async with self._uow() as uow:
+            return await uow.chat_settings.get_by_widget_key(widget_key)
+
+    async def start_widget(self, widget_key: str, name: str | None) -> WidgetStart:
+        name = (name or "").strip()[:80] or DEFAULT_VISITOR_NAME
+        async with self._uow() as uow:
+            settings = await _settings(uow, widget_key)
+            now = self._clock.now()
+            contact = Contact(
+                id=new_id("ct"),
+                company_id=settings.company_id,
+                channel=Channel.INTERNAL,
+                handle=new_id("v"),
+                name=name,
+                created_at=now,
+            )
+            token = self._tokens.new_token()
+            await uow.contacts.add(contact)
+            await uow.widget_sessions.add(
+                WidgetSession(
+                    id=new_id("ws"),
+                    company_id=settings.company_id,
+                    contact_id=contact.id,
+                    token_hash=self._tokens.hash(token),
+                    created_at=now,
+                    expires_at=now + self._ttl,
+                )
+            )
+            await uow.commit()
+            return WidgetStart(token, settings.assistant_name)
+
+    async def widget_message(self, widget_key: str, token: str | None, text: str) -> list[Message]:
+        """Mensagem do visitante. Devolve o que ele deve ver de novo (aviso, a própria mensagem, resposta)."""
+        async with self._uow() as uow:
+            settings, contact = await self._visitor(uow, widget_key, token)
+        created = await self.receive(settings, contact, text)
+        return [m for m in created if m.author is not Author.SYSTEM]
+
+    async def widget_messages(self, widget_key: str, token: str | None, after: str | None) -> list[Message]:
+        """O que o visitante vê da conversa: sem as mensagens internas de sistema."""
+        async with self._uow() as uow:
+            _, contact = await self._visitor(uow, widget_key, token)
+            conversation = await uow.conversations.open_for_contact(contact.id)
+            if conversation is None:
+                return []
+            thread = [m for m in await uow.messages.thread(conversation.id) if m.author is not Author.SYSTEM]
+            return _after(thread, after)
+
+    async def receive(self, settings: ChatSettings, contact: Contact, text: str) -> list[Message]:
+        """Regra comum a todos os canais: grava a mensagem do cliente e, se a conversa está com o bot, responde.
+
+        O agente roda **fora** de transação: ele pode levar segundos (modelo de linguagem). Primeiro a
+        mensagem do cliente é gravada; depois o agente responde; por fim a resposta é gravada só se a
+        conversa ainda estiver com o bot (alguém da equipe pode ter assumido no meio).
+        """
+        text = text.strip()
+        if not text:
+            raise InvalidInput("Escreva a mensagem antes de enviar.", code="empty_message")
+        if len(text) > MAX_MESSAGE_LENGTH:
+            raise InvalidInput(f"Use até {MAX_MESSAGE_LENGTH} caracteres.", code="message_too_long")
+
+        stamp = Stamper(self._clock)
+        async with self._uow() as uow:
+            incoming = await self._store_incoming(uow, settings, contact, text, stamp)
+            await uow.commit()
+        if incoming.agent_input is None:
+            return incoming.created
+
+        reply = await self._agent.reply(incoming.agent_input)
+
+        async with self._uow() as uow:
+            conversation = await uow.conversations.get(incoming.conversation_id)
+            if conversation is None or conversation.mode is not Mode.BOT:
+                return incoming.created  # a equipe assumiu enquanto o agente pensava: a resposta é descartada
+            created = await self._store_reply(uow, conversation, reply, incoming.restore, stamp)
+            await uow.commit()
+        return incoming.created + created
+
+    async def _store_incoming(
+        self, uow: ConversationUnitOfWork, settings: ChatSettings, contact: Contact, text: str, stamp: Stamper
+    ) -> _Incoming:
+        created: list[Message] = []
+        existing = await uow.conversations.open_for_contact(contact.id)
+        history: Sequence[Message] = ()
+        if existing is None:
+            at = stamp.next()
+            conversation = Conversation(
+                id=new_id("c"),
+                company_id=contact.company_id,
+                contact_id=contact.id,
+                channel=contact.channel,
+                mode=Mode.BOT,
+                assignee_id=None,
+                created_at=at,
+                last_message_at=at,
+            )
+            await uow.conversations.add(conversation)
+        else:
+            conversation = existing
+            history = await uow.messages.thread(conversation.id)
+
+        if contact.privacy_notice_sent_at is None:
+            at = stamp.next()
+            notice = new_message(
+                conversation, Author.BOT, settings.privacy_notice(), at, agent_label=PRIVACY_NOTICE_LABEL
+            )
+            conversation = await _post(uow, conversation, notice, created)
+            await uow.contacts.save(_with_notice(contact, at))
+
+        conversation = await _post(
+            uow, conversation, new_message(conversation, Author.CUSTOMER, text, stamp.next()), created
+        )
+        if conversation.mode is not Mode.BOT:
+            return _Incoming(conversation.id, created, None, None)  # com a equipe: a pessoa responde pela caixa
+
+        context = [m for m in history if m.author is not Author.SYSTEM][-HISTORY_SIZE:]
+        redaction = self._redactor.redact(*(m.text for m in context), text)
+        agent_input = AgentInput(
+            company_id=contact.company_id,
+            conversation_id=conversation.id,
+            history=tuple(TurnMessage(m.author, t) for m, t in zip(context, redaction.texts, strict=False)),
+            text=redaction.texts[-1],
+        )
+        return _Incoming(conversation.id, created, agent_input, redaction.restore)
+
+    async def _store_reply(
+        self,
+        uow: ConversationUnitOfWork,
+        conversation: Conversation,
+        reply: AgentReply,
+        restore: Callable[[str], str] | None,
+        stamp: Stamper,
+    ) -> list[Message]:
+        created: list[Message] = []
+        text = restore(reply.text) if restore else reply.text
+        bot = new_message(conversation, Author.BOT, text, stamp.next(), agent_label=reply.label)
+        conversation = await _post(uow, conversation, bot, created)
+        if reply.handoff_reason is not None:
+            at = stamp.next()
+            conversation = conversation.with_changes(mode=Mode.QUEUE, assignee_id=None)
+            await uow.handoffs.add(
+                Handoff(
+                    id=new_id("h"),
+                    conversation_id=conversation.id,
+                    company_id=conversation.company_id,
+                    origin=HandoffOrigin.AUTO,
+                    reason=reply.handoff_reason,
+                    note=reply.handoff_note,
+                    requested_by_user_id=None,
+                    requested_by_name=None,
+                    assigned_to_user_id=None,
+                    at=at,
+                )
+            )
+            label = HANDOFF_REASON_LABELS[reply.handoff_reason].lower()
+            await _post(
+                uow,
+                conversation,
+                new_message(conversation, Author.SYSTEM, f"Transbordo automático · {label}", at),
+                created,
+            )
+        return created
+
+    async def _visitor(
+        self, uow: ConversationUnitOfWork, widget_key: str, token: str | None
+    ) -> tuple[ChatSettings, Contact]:
+        settings = await _settings(uow, widget_key)
+        session = await uow.widget_sessions.get_by_token_hash(self._tokens.hash(token)) if token else None
+        if session is None or session.company_id != settings.company_id or not session.is_valid(self._clock.now()):
+            raise NotAuthenticated(
+                "Sua conversa expirou. Recarregue a página para começar outra.", code="widget_session_invalid"
+            )
+        contact = await uow.contacts.get(session.contact_id)
+        if contact is None:  # pragma: no cover - integridade garantida pela chave estrangeira
+            raise NotAuthenticated(code="widget_session_invalid")
+        return settings, contact
+
+
+async def _settings(uow: ConversationUnitOfWork, widget_key: str) -> ChatSettings:
+    settings = await uow.chat_settings.get_by_widget_key(widget_key)
+    if settings is None:
+        raise NotFound("Este chat não está disponível.", code="widget_not_found")
+    return settings
+
+
+@dataclass(frozen=True, slots=True)
+class _Incoming:
+    conversation_id: str
+    created: list[Message]
+    #: None quando a conversa está com a equipe: o agente não responde.
+    agent_input: AgentInput | None
+    restore: Callable[[str], str] | None
+
+
+async def _post(
+    uow: ConversationUnitOfWork, conversation: Conversation, message: Message, created: list[Message]
+) -> Conversation:
+    """Grava a mensagem e avança `last_message_at`. Devolve a conversa atualizada."""
+    message = not_before(conversation, message)
+    await uow.messages.add(message)
+    conversation = conversation.with_changes(last_message_at=message.created_at)
+    await uow.conversations.save(conversation)
+    created.append(message)
+    return conversation
+
+
+def _with_notice(contact: Contact, at: datetime) -> Contact:
+    return replace(contact, privacy_notice_sent_at=at)
+
+
+def _after(thread: list[Message], after: str | None) -> list[Message]:
+    if after is None:
+        return thread
+    for i, message in enumerate(thread):
+        if message.id == after:
+            return thread[i + 1 :]
+    return thread

@@ -1,0 +1,73 @@
+"""O que os módulos precisam para conversar com um modelo de linguagem, sem saber qual.
+
+`agents` (e depois `knowledge`) pedem uma geração dizendo a etapa; o módulo `ai` escolhe o
+modelo da etapa, troca para o reserva quando o principal falha e registra o uso em `llm_usage`.
+Tudo o que entra aqui já passou pelo `PiiRedactor` (CLAUDE.md, LGPD, regra 2).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Literal, Protocol
+
+
+class Stage(StrEnum):
+    """Etapas do atendimento que usam modelo (iguais às da tela de IA)."""
+
+    ROUTER = "router"
+    SPECIALISTS = "specialists"
+    EMBEDDINGS = "embeddings"
+    OCR = "ocr"
+
+
+class Effort(StrEnum):
+    """Quanto o modelo deve pensar. Classificar a intenção pede pouco; responder, um pouco mais."""
+
+    LOW = "low"
+    MEDIUM = "medium"
+
+
+@dataclass(frozen=True, slots=True)
+class LlmMessage:
+    role: Literal["user", "assistant"]
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class LlmRequest:
+    system: str
+    messages: tuple[LlmMessage, ...]
+    #: JSON Schema da resposta. Com ele, o provedor devolve um objeto validado em `LlmResult.data`.
+    schema: dict[str, Any] | None = None
+    max_tokens: int = 1024
+    effort: Effort = Effort.LOW
+
+
+@dataclass(frozen=True, slots=True)
+class LlmResult:
+    text: str
+    input_tokens: int
+    output_tokens: int
+    data: dict[str, Any] | None = None
+    #: Região onde o provedor rodou, quando ele informa (transferência internacional, regra 9).
+    region: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CallContext:
+    """Quem pediu a chamada. Vai para o `llm_usage`, nunca para o modelo."""
+
+    company_id: str
+    stage: Stage
+    conversation_id: str | None = None
+    run_id: str | None = None
+    agent_id: str | None = None
+
+
+class ModelUnavailable(Exception):
+    """Nenhum modelo da etapa respondeu (sem chave, provedor fora do ar, tempo esgotado)."""
+
+
+class LanguageModel(Protocol):
+    async def generate(self, ctx: CallContext, request: LlmRequest) -> LlmResult: ...

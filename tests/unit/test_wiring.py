@@ -7,7 +7,18 @@ from tests.fakes import MemoryStore, MemoryUnitOfWork, PlainHasher
 
 
 def test_metadata_tem_as_tabelas_de_todos_os_modulos() -> None:
-    assert {"companies", "users", "sessions"} <= set(metadata.tables)
+    assert {
+        "companies",
+        "users",
+        "sessions",
+        "audit_events",
+        "chat_settings",
+        "contacts",
+        "widget_sessions",
+        "conversations",
+        "messages",
+        "handoffs",
+    } <= set(metadata.tables)
 
 
 async def test_ciclo_de_vida_fecha_a_engine() -> None:
@@ -27,3 +38,13 @@ async def test_seed_nao_duplica() -> None:
     assert again == []
     assert store.users["u_diego"].must_change_password
     assert not store.users["u_paula"].active
+
+
+async def test_seed_das_conversas_nao_duplica() -> None:
+    from assessoria.scripts.seed import seed_conversations
+    from tests.fakes import ConversationStore, MemoryConversationUnitOfWork
+
+    chats = ConversationStore()
+    assert await seed_conversations(lambda: MemoryConversationUnitOfWork(chats))
+    assert not await seed_conversations(lambda: MemoryConversationUnitOfWork(chats))
+    assert set(chats.conversations) == {"c_joao", "c_larissa", "c_rafael"}

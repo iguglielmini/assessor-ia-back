@@ -42,10 +42,10 @@ reescreve para esta API sem o prefixo, então não há CORS.
 ## Estado atual
 
 - Pronto: `modules/identity` (login, sessão, primeiro acesso, equipe), seed da Aurora, migração `0001_identidade`.
+- Pronto (fatia 1): `modules/conversations` (caixa da equipe, transbordo, chat do site via `/widget`) e a base de privacidade em `shared/` (redator, cifra, índice cego, auditoria, filtro de logs), migração `0002_conversas_e_privacidade`.
+- Pronto (fatia 2): `modules/agents` (Recepção e Assistentes, rascunho e publicação, simulador, grafo no LangGraph) e `modules/ai` (OpenAI, Gemini e Anthropic atrás de `LLMProvider`, `ModelGateway` com reserva e orçamento, registro em `llm_usage`, tela de uso e custo, cotação do dólar do dia pela PTAX do Banco Central), migrações `0003_agentes_e_ia` e `0004_cotacao_do_dolar`. As conversas do widget já são respondidas pelos agentes publicados.
 - Próximos, nesta ordem (fatias verticais, cada uma termina com o front ligado sem mock):
-  1. `conversations` + chat interno como canal + agente provisório por regra simples
-  2. `agents` (LangGraph) + `ai` (OpenAI, Gemini e Anthropic atrás de `LLMProvider`, registro em `llm_usage`)
-  3. `knowledge` (upload, extração, trechos, pgvector)
+  3. `knowledge` (upload, extração, trechos, pgvector), e os especialistas passam a consultar as bases
   4. `channels` externos: Telegram, depois WhatsApp pelo Twilio Sandbox; limite de tentativas no login
   5. `reports` (Painel) e uso/custo de IA
 - A camada de privacidade (LGPD, abaixo) nasce na fatia 1 e acompanha todas as outras.
@@ -60,7 +60,7 @@ Toda decisão de produto aqui precisa respeitar isso. As regras técnicas abaixo
 em código novo; o que for decisão jurídica fica marcado como pendente para validar com quem
 cuida do jurídico, e não deve ser inventado.
 
-### Módulo `privacy` (em `shared` ou `modules/privacy`, decidir na fatia 1)
+### Privacidade (portas em `shared/domain/privacy.py`, adaptadores em `shared/infrastructure/privacy/`; exportar e anonimizar vão para `modules/privacy`)
 
 Portas:
 

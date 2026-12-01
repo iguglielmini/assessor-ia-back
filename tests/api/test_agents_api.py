@@ -1,0 +1,200 @@
+"""Contrato HTTP dos agentes (`src/features/agents/types.ts`) e o widget respondido pelo LangGraph."""
+
+from collections.abc import AsyncIterator, Awaitable, Callable
+
+import httpx
+import pytest
+
+from assessoria.config import Settings
+from assessoria.container import build_container
+from assessoria.main import create_app
+from assessoria.modules.ai.domain.models import ProviderId, ProviderKey
+from assessoria.modules.conversations.domain.models import HandoffReason, Mode
+from tests.fakes import (
+    AgentsStore,
+    AiStore,
+    ConversationStore,
+    FakeProvider,
+    FakeRateSource,
+    FixedClock,
+    MemoryAgentsUnitOfWork,
+    MemoryAiUnitOfWork,
+    MemoryAuditLog,
+    MemoryConversationUnitOfWork,
+    MemoryStore,
+    MemoryUnitOfWork,
+    PlainHasher,
+    RecordingSender,
+    SequentialTokens,
+    brain,
+)
+
+Login = Callable[[str], Awaitable[httpx.Response]]
+
+CONFIG = {"router", "specialists", "publishedVersion", "publishedAt", "publishedBy", "pendingChanges"}
+ROUTER = {"guidelines", "fallback", "confidenceThreshold", "maxIntentsPerMessage", "handoffRules", "state"}
+RULES = {"noAnswer", "customerAsks", "misunderstandings", "toolFailure"}
+SPECIALIST = {
+    "id",
+    "name",
+    "intent",
+    "examples",
+    "instructions",
+    "baseIds",
+    "canHandoff",
+    "active",
+    "state",
+    "updatedAt",
+}
+DRAFT = {
+    "name": "Pós-venda",
+    "intent": "Dúvidas depois da compra, como nota fiscal e garantia.",
+    "examples": ["Cadê minha nota?"],
+    "instructions": "Explique como pedir a nota fiscal e a garantia, sem inventar prazos.",
+    "baseIds": [],
+    "canHandoff": True,
+    "active": True,
+}
+CPF = "529.982.247-25"
+
+
+async def test_configuracao_no_formato_do_front(client: httpx.AsyncClient, login: Login) -> None:
+    await login("marina")
+    body = (await client.get("/agents")).json()
+    assert set(body) == CONFIG
+    assert set(body["router"]) == ROUTER and set(body["router"]["handoffRules"]) == RULES
+    assert all(set(s) == SPECIALIST and s["updatedAt"].endswith("Z") for s in body["specialists"])
+    assert [s["state"] for s in body["specialists"]] == ["published", "changed", "new"]
+    assert (body["publishedVersion"], body["publishedBy"], body["pendingChanges"]) == (1, "Marina Souza", 2)
+    assert body["publishedAt"].endswith("Z")
+
+
+async def test_editar_e_publicar(client: httpx.AsyncClient, login: Login) -> None:
+    await login("marina")
+    router = {k: v for k, v in (await client.get("/agents")).json()["router"].items() if k != "state"}
+    saved = await client.put("/agents/router", json={**router, "maxIntentsPerMessage": 1})
+    assert saved.status_code == 200 and saved.json()["router"]["state"] == "changed"
+    out_of_range = await client.put("/agents/router", json={**router, "confidenceThreshold": 0.1})
+    assert (out_of_range.status_code, out_of_range.json()["code"]) == (422, "validation_error")
+    short = await client.put("/agents/router", json={**router, "guidelines": "curta"})
+    assert (short.status_code, short.json()["code"]) == (422, "invalid_router")
+
+    created = await client.post("/agents/specialists", json=DRAFT)
+    assert created.status_code == 201
+    assert set(created.json()) == SPECIALIST and created.json()["state"] == "new"
+    duplicated = await client.post("/agents/specialists", json={**DRAFT, "name": "vendas"})
+    assert (duplicated.status_code, duplicated.json()["code"]) == (409, "agent_exists")
+    missing = await client.put("/agents/specialists/a_nada", json=DRAFT)
+    assert (missing.status_code, missing.json()["code"]) == (404, "agent_not_found")
+    edited = await client.put(f"/agents/specialists/{created.json()['id']}", json={**DRAFT, "active": False})
+    assert edited.json()["active"] is False
+
+    published = await client.post("/agents/publish")
+    assert published.status_code == 200
+    assert (published.json()["publishedVersion"], published.json()["pendingChanges"]) == (2, 0)
+
+
+async def test_funcionario_so_testa(
+    client: httpx.AsyncClient, login: Login, ai_store: AiStore, clock: FixedClock
+) -> None:
+    ai_store.keys[("c_aurora", ProviderId.ANTHROPIC)] = ProviderKey(
+        "c_aurora", ProviderId.ANTHROPIC, "sk-ant-x", clock.now()
+    )
+    await login("carlos")
+    assert (await client.get("/agents")).status_code == 403
+    assert (await client.post("/agents/publish")).status_code == 403
+    res = await client.post(
+        "/agents/test",
+        json={
+            "version": "draft",
+            "history": [{"role": "customer", "text": "oi"}, {"role": "assistant", "text": "Olá!"}],
+            "text": f"Quanto custa o tênis? Meu CPF é {CPF}",
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert set(body) == {"parts", "trace"}
+    assert set(body["parts"][0]) == {"agentId", "agentName", "text", "sources"}
+    assert body["parts"][0]["agentName"] == "Vendas" and CPF in body["parts"][0]["text"]
+    assert set(body["trace"]) == {"intents", "outcome", "handoffReason", "steps", "latencyMs"}
+    assert set(body["trace"]["intents"][0]) == {"agentId", "agentName", "confidence", "selected"}
+    assert body["trace"]["outcome"] == "answered" and body["trace"]["handoffReason"] is None
+
+    handoff = await client.post(
+        "/agents/test", json={"version": "published", "history": [], "text": "Quero falar com uma pessoa"}
+    )
+    assert handoff.json()["trace"]["handoffReason"] == "Cliente pediu uma pessoa"
+    bad = await client.post("/agents/test", json={"version": "outra", "history": [], "text": "oi"})
+    assert bad.status_code == 422
+
+
+# ---------- widget respondido pelos agentes publicados ----------
+
+
+@pytest.fixture
+async def live(
+    settings: Settings,
+    store: MemoryStore,
+    chats: ConversationStore,
+    clock: FixedClock,
+    agents_store: AgentsStore,
+) -> AsyncIterator[tuple[httpx.AsyncClient, ConversationStore, FakeProvider]]:
+    """O container com o atendimento de verdade (LangGraph), só o provedor de modelo é falso."""
+    ai = AiStore()
+    ai.keys[("c_aurora", ProviderId.ANTHROPIC)] = ProviderKey("c_aurora", ProviderId.ANTHROPIC, "sk-ant-x", clock.now())
+    llm = FakeProvider(brain)
+    container = build_container(
+        settings,
+        uow=lambda: MemoryUnitOfWork(store),
+        conversations_uow=lambda: MemoryConversationUnitOfWork(chats),
+        audit=MemoryAuditLog(),
+        hasher=PlainHasher(),
+        tokens=SequentialTokens(),
+        clock=clock,
+        sender=RecordingSender(),
+        ai_uow=lambda: MemoryAiUnitOfWork(ai),
+        llm_providers=dict.fromkeys(ProviderId, llm),
+        agents_uow=lambda: MemoryAgentsUnitOfWork(agents_store),
+        rate_source=FakeRateSource(),
+    )
+    app = create_app(container, settings)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+        yield c, chats, llm
+
+
+async def test_widget_respondido_pelos_agentes(
+    live: tuple[httpx.AsyncClient, ConversationStore, FakeProvider],
+) -> None:
+    client, chats, llm = live
+    token = (await client.post("/widget/wk_aurora_demo/sessions", json={"name": "Ana"})).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    sent = await client.post(
+        "/widget/wk_aurora_demo/messages", json={"text": f"Quanto custa o tênis? CPF {CPF}"}, headers=headers
+    )
+    reply = sent.json()["messages"][-1]
+    assert reply["author"] == "bot" and reply["text"].startswith("O Tênis Trilha Pro sai por R$ 349,90.")
+    assert CPF in reply["text"]  # o marcador volta a ser o CPF só aqui dentro
+    assert CPF not in llm.everything_received()
+    bot = next(m for m in chats.messages.values() if m.text == reply["text"])
+    assert bot.agent_label == "Vendas v1"
+
+    await client.post("/widget/wk_aurora_demo/messages", json={"text": "Quero falar com um atendente"}, headers=headers)
+    conversation = next(c for c in chats.conversations.values() if c.id == bot.conversation_id)
+    assert conversation.mode is Mode.QUEUE
+    handoff = next(h for h in chats.handoffs.values() if h.conversation_id == conversation.id)
+    assert (handoff.reason, handoff.note) == (HandoffReason.CUSTOMER_REQUESTED, "Cliente pediu uma pessoa")
+
+
+async def test_sem_chave_de_provedor_a_conversa_vai_para_a_fila(
+    live: tuple[httpx.AsyncClient, ConversationStore, FakeProvider],
+) -> None:
+    client, chats, llm = live
+    llm.failing = {"claude-opus-5-5": "timeout", "gpt-6.2-sol": "timeout"}
+    token = (await client.post("/widget/wk_aurora_demo/sessions", json={"name": "Bia"})).json()["token"]
+    sent = await client.post(
+        "/widget/wk_aurora_demo/messages", json={"text": "Quanto custa?"}, headers={"Authorization": f"Bearer {token}"}
+    )
+    assert sent.json()["messages"][-1]["text"].startswith("Tive um problema para responder agora.")
+    handoff = next(h for h in chats.handoffs.values() if h.note == "Falha ao consultar o modelo")
+    assert handoff.reason is HandoffReason.NO_ANSWER

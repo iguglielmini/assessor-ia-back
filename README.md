@@ -12,7 +12,7 @@ cp .env.example .env
 make install     # dependências
 make db          # Postgres com pgvector em localhost:5432
 make migrate     # cria as tabelas
-make seed        # Aurora Calçados e as pessoas de demonstração
+make seed        # Aurora Calçados, pessoas, chat do site, conversas e agentes de demonstração
 make dev         # http://localhost:8000 (documentação em /docs)
 ```
 
@@ -35,6 +35,27 @@ NEXT_PUBLIC_API_MOCK=false
 | paula@auroracalcados.com.br | `demo` | Funcionária desativada |
 
 O seed recusa rodar com `ENVIRONMENT=production`.
+
+O seed também cria o chat do site da Aurora: o widget usa a chave `wk_aurora_demo` e aceita
+chamadas de `http://localhost:3000` e `http://localhost:5173`.
+
+## Agentes e provedores de IA
+
+O seed cria a Recepção e três assistentes da Aurora (Vendas e Trocas no ar, na versão 1).
+Para o atendimento responder de verdade, a Aurora precisa de pelo menos uma chave de provedor:
+
+- pela tela **Inteligência artificial** (entre como administrador), ou
+- em desenvolvimento, colocando `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` ou `GEMINI_API_KEY` no `.env` antes do `make seed`.
+
+As chaves ficam cifradas no banco e a tela só mostra os 4 últimos caracteres. Sem nenhuma chave, o
+widget responde que vai chamar alguém e a conversa vai para a fila. Os testes nunca chamam um
+provedor de verdade.
+
+## Chaves de privacidade
+
+Mensagens, nomes e identificadores dos clientes ficam cifrados no banco. Em produção, defina
+`FIELD_CIPHER_KEY` e `BLIND_INDEX_KEY` (diferentes entre si; veja o `.env.example` para gerar).
+Sem elas, a API não sobe em produção. Em desenvolvimento são usadas chaves fixas.
 
 ## Comandos
 

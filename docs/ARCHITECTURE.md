@@ -27,16 +27,37 @@ src/assessoria/
 ├── config.py                # Settings (variáveis de ambiente)
 ├── models.py                # junta as tabelas de todos os módulos para o Alembic
 ├── shared/
-│   ├── domain/              # erros de negócio, perfis e permissões, Clock, ids
-│   └── infrastructure/      # banco (engine, Base, UtcDateTime) e HTTP (erros, CamelModel)
+│   ├── domain/              # erros, perfis e permissões, Clock, TokenGenerator, ids, privacidade, LanguageModel
+│   └── infrastructure/
+│       ├── db.py            # engine, Base, UtcDateTime
+│       ├── http/            # erros, CamelModel, limite de requisições
+│       └── privacy/         # redator, cifra, índice cego, auditoria (SQL) e filtro de logs
 ├── modules/
-│   └── identity/            # sessão (auth) e equipe
-│       ├── domain/          # Company, User, Session, Actor, regra de senha
-│       ├── application/     # AuthService, TeamService e as portas (ports.py)
+│   ├── identity/            # sessão (auth) e equipe
+│   │   ├── domain/          # Company, User, Session, Actor, regra de senha
+│   │   ├── application/     # AuthService, TeamService e as portas (ports.py)
+│   │   └── adapters/
+│   │       ├── inbound/http/        # rotas FastAPI e schemas (camelCase)
+│   │       └── outbound/            # Argon2, tokens, persistência SQLAlchemy
+│   ├── conversations/       # caixa da equipe, transbordo, chat do site (widget)
+│   │   ├── domain/          # Contact, Conversation, Message, Handoff, ChatSettings, máscara do contato
+│   │   ├── application/     # InboxService (equipe), CustomerChatService (cliente) e as portas
+│   │   └── adapters/
+│   │       ├── inbound/http/        # /conversations (painel) e /widget (site da empresa)
+│   │       └── outbound/            # SQL com cifra, agentes publicados, envio, diretório da equipe
+│   ├── agents/              # Recepção (roteador) e Assistentes (especialistas)
+│   │   ├── domain/          # RouterConfig, SpecialistDraft, Publication, AgentRun
+│   │   ├── application/     # AgentsService, Playbook (prompts e regras de transbordo) e as portas
+│   │   └── adapters/
+│   │       ├── inbound/http/        # /agents
+│   │       └── outbound/            # grafo LangGraph, SQL (JSONB)
+│   └── ai/                  # provedores de modelo, modelo por etapa, orçamento, uso e custo
+│       ├── domain/          # ModelInfo, ProviderKey, StageConfig, Budget, LlmUsage, catálogo e preços
+│       ├── application/     # ModelGateway (toda chamada de modelo), AiService (tela) e as portas
 │       └── adapters/
-│           ├── inbound/http/        # rotas FastAPI e schemas (camelCase)
-│           └── outbound/            # Argon2, tokens, persistência SQLAlchemy
-└── scripts/seed.py          # dados de demonstração
+│           ├── inbound/http/        # /ai
+│           └── outbound/            # Anthropic, OpenAI e Gemini (SDKs oficiais), SQL com cifra
+└── scripts/seed.py          # pessoas, chat, conversas e agentes da Aurora (iguais à API simulada)
 ```
 
 **Direção das dependências** (a regra que não se quebra):
@@ -59,7 +80,7 @@ container.py      ──►  todos (é o único que conhece as duas pontas)
 ## Contratos com o front
 
 - JSON em **camelCase** (`CamelModel`) e datas em UTC com `Z` (o `z.iso.datetime()` do front só aceita assim).
-- O front chama `/api/*` e o Next reescreve para esta API **sem o prefixo**, no mesmo domínio. Por isso não há CORS e o cookie é de primeira parte.
+- O front chama `/api/*` e o Next reescreve para esta API **sem o prefixo**, no mesmo domínio. Por isso não há CORS e o cookie é de primeira parte. A única exceção é o widget (`/widget/*`, abaixo).
 - Sessão em cookie `assessoria_session`: `HttpOnly`, `SameSite=Lax`, `Secure` em produção. O banco guarda só o SHA-256 do token.
 - Contratos atendidos hoje:
 
@@ -68,6 +89,15 @@ container.py      ──►  todos (é o único que conhece as duas pontas)
 | `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`, `POST /auth/password` | sessão e primeiro acesso |
 | `GET/POST /team/members`, `PATCH /team/members/{id}`, `POST /team/members/{id}/reset-password` | equipe |
 | `GET /team/assignees` | quem pode receber conversa transferida |
+| `GET /conversations?filter=all\|queue\|mine\|bot` | caixa de conversas (resumo) |
+| `GET /conversations/{id}` | conversa aberta, com as mensagens |
+| `POST /conversations/{id}/handoff`, `/take-over`, `/return-to-bot`, `/messages` | transbordo manual, assumir, devolver ao bot, responder |
+| `POST /widget/{widgetKey}/sessions` | **público**: o visitante do site começa uma conversa e recebe um token |
+| `POST /widget/{widgetKey}/messages`, `GET /widget/{widgetKey}/messages?after=` | **público**: mandar mensagem e buscar as novas (`Authorization: Bearer`) |
+| `GET /agents`, `PUT /agents/router`, `POST /agents/specialists`, `PUT /agents/specialists/{id}`, `POST /agents/publish` | configurar e colocar no ar os agentes |
+| `POST /agents/test` | simulador (rascunho ou publicado) |
+| `GET /ai/config`, `GET /ai/usage?period=7d\|30d\|month` | provedores, modelos, etapas, orçamento; uso e custo |
+| `PUT/DELETE /ai/providers/{openai\|gemini\|anthropic}`, `PUT /ai/stages/{stage}`, `PUT /ai/budget` | chaves, modelo por etapa e orçamento |
 | `GET /health` | verificação de saúde |
 
 Os demais contratos estão descritos no `docs/ARCHITECTURE.md` do front, por tela.
@@ -82,22 +112,166 @@ Os demais contratos estão descritos no `docs/ARCHITECTURE.md` do front, por tel
 - Ninguém muda o próprio perfil ou acesso (`409 self_change`); a empresa nunca fica sem administrador ativo (`409 last_admin`).
 - Pessoa de outra empresa é tratada como inexistente (`404`), para não revelar ids.
 
+## Conversas (fatia 1)
+
+Os contratos são os do front (`src/features/conversations/types.ts` e `src/lib/api/mock/index.ts`).
+Onde a API difere do mock, ela é sempre mais restritiva:
+
+| Situação | Mock | API |
+|---|---|---|
+| Funcionário abre conversa com o bot ou de outra pessoa | devolve | `404 conversation_not_found` |
+| Funcionário abre conversa da fila | devolve com texto | devolve **sem** as mensagens; `lastMessage` vira "Assuma a conversa para ver as mensagens." |
+| Transferir para outra pessoa sem `conversations:assign` | aceita | `403 forbidden` |
+| `assignTo` desativado, inexistente ou de outra empresa | manda para a fila sem avisar | `422 invalid_assignee` |
+| Devolver ao bot o que já está com o bot | aceita | `409 invalid_state` |
+| Funcionário devolve ao bot o que não assumiu | aceita | `403 forbidden` |
+| Mensagem vazia ou com mais de 4000 caracteres; nota com mais de 280 | aceita | `422` |
+| `filter` desconhecido | trata como `all` | `422 validation_error` |
+
+Quem vê o quê:
+
+| | Administrador e gerente | Funcionário |
+|---|---|---|
+| Lista | todas da empresa | a fila e as que assumiu |
+| Texto das mensagens | todas | só as que assumiu |
+| Assumir da fila e responder as suas | ✓ | ✓ |
+| Transferir para outra pessoa | ✓ | |
+| Devolver ao bot | ✓ | só as que assumiu |
+
+- Responder exige ter assumido (`409 not_assigned`). Assumir exige que a conversa esteja na fila, e transferir exige que esteja com o bot (`409 invalid_state`).
+- Desativar alguém na Equipe devolve para a fila as conversas que estavam com a pessoa, com uma mensagem de sistema. O `TeamService` chama a porta `AssignmentReleaser`, que o `InboxService` implementa. Assim `identity` não importa `conversations`.
+- `contactHandle` sai **sempre mascarado** (`+55 83 •••• 4471`, `@jo•••`, `Visitante do site •••a1b2`).
+- Uma mensagem nova nunca fica antes da última da conversa. O horário é ajustado em microssegundos, para a ordem não depender do relógio de cada réplica.
+
+**Chat do site (widget).** A empresa coloca o chat no próprio site, e ele usa a API pública `/widget/{widgetKey}/…`:
+
+- `widgetKey` é público (vai no código do site). O visitante recebe um token ao abrir a conversa e o envia em `Authorization: Bearer`. O banco guarda só o SHA-256, como na sessão de login. O token vale 30 dias (`WIDGET_SESSION_TTL_DAYS`).
+- **O CORS vale só aqui, e só para os sites cadastrados** pela empresa (`chat_settings.widget_origins`). Outro site recebe `403 origin_not_allowed`. Uma chamada sem `Origin` (de servidor) passa, e o limite de requisições protege.
+- **Limite de requisições:** 30 por minuto por visitante e por IP para abrir sessão e mandar mensagem (`WIDGET_RATE_LIMIT_PER_MINUTE`), e 120 por minuto para buscar as novas. Acima disso, `429 rate_limited`. O contador fica na memória do processo; com mais de uma réplica, troque por Redis.
+- O visitante não vê as mensagens de sistema nem o rótulo do agente.
+- A mesma regra de entrada (`CustomerChatService.receive`) vai atender o Telegram e o WhatsApp. Muda só quem entrega a mensagem.
+
+**Quem responde:** os agentes publicados (abaixo). O agente roda **fora da transação**: a
+mensagem do cliente é gravada primeiro, o agente responde (pode levar segundos) e a resposta só é
+gravada se a conversa ainda estiver com o bot. Se alguém da equipe assumiu no meio, a resposta do
+bot é descartada. O rótulo da mensagem diz quem respondeu e em que versão (`Vendas v3`, `Recepção v3`).
+
+## Agentes (fatia 2)
+
+Contratos: `src/features/agents/types.ts` e `src/lib/api/mock/agents.ts` do front.
+
+```
+START → router ─┬─ Send("specialist") × N, em paralelo ─┐
+                └───────────────────────────────────────┴→ guard → END
+```
+
+O grafo fica em `adapters/outbound/langgraph_runtime.py`; o que cada nó faz (prompts, leitura da
+saída estruturada, regras de transbordo) fica no `Playbook`, na camada de aplicação, sem framework.
+
+- **Rascunho e publicação.** Recepção e assistentes são editados como rascunho. Colocar no ar grava uma **foto imutável** do conjunto (`agent_publications`, versão 1, 2, 3…). O atendimento usa só a última versão publicada, então o roteador nunca aponta para um assistente fora do ar. O estado de cada item (`new`, `changed`, `published`) vem da comparação entre o rascunho e essa foto.
+- **Roteador** (etapa `router`, esforço baixo): recebe nome, intenção e exemplos de cada assistente **ativo** e devolve, por saída estruturada, `[{agentId, confidence}]` e `customerWantsHuman`. Escolhe até `maxIntentsPerMessage` assistentes acima de `confidenceThreshold`.
+- **Especialistas** (etapa `specialists`, esforço médio), em paralelo: respondem só com as diretrizes e as próprias instruções e devolvem `{answer, answered, needsHuman}`. **Ainda não consultam documentos** (a base de conhecimento é a fatia 3): sem a informação, dizem que vão confirmar com a equipe.
+- **Regras de transbordo** (`guard`), na ordem:
+
+| Situação | Resultado | Motivo na tela | Motivo na conversa |
+|---|---|---|---|
+| Modelo falhou e `toolFailure` ligado | transfere | Falha ao consultar o modelo | `no_answer` |
+| Modelo falhou e `toolFailure` desligado | pede para mandar de novo | | |
+| Cliente pediu uma pessoa (pela intenção) e `customerAsks` ligado | transfere | Cliente pediu uma pessoa | `customer_requested` |
+| Nenhuma intenção e `fallback = handoff` | transfere | Assunto não identificado | `no_answer` |
+| Nenhuma intenção pela N-ésima vez seguida (`misunderstandings`) | transfere | Não entendeu N vezes seguidas | `no_answer` |
+| Nenhuma intenção | pergunta o assunto ("Não entendi bem. …") | | |
+| As instruções mandam transferir (`needsHuman`) e o assistente pode transferir | transfere | {Nome} pediu ajuda da equipe | `no_answer` |
+| O assistente não soube, `noAnswer` ligado e ele pode transferir | transfere | {Nome} não achou base para responder | `no_answer` |
+
+- **"Frete para João Pessoa"** não é pedido de pessoa: quem decide é a intenção que o roteador devolve, nunca uma palavra solta.
+- **Cada execução** vira uma linha em `agent_runs` (versão, se foi teste, resultado, motivo, intenções com a confiança, passos, latência, erro), **sem texto**. É a base do Painel na fatia 5.
+- **Simulador** (`POST /agents/test`, `agents:test`): roda o mesmo grafo no rascunho ou no publicado e responde na hora. O front menciona `run_id` + consulta, mas o contrato atual já é síncrono. A conversa de teste também é redigida antes do modelo.
+- **Nada publicado:** no atendimento, a conversa vai para a fila ("Nenhum agente no ar").
+
+Onde a API difere do mock (sempre mais restritiva):
+
+| Situação | Mock | API |
+|---|---|---|
+| Nome repetido ao **editar** um assistente | aceita | `409 agent_exists` (o mock só confere ao criar) |
+| Faixas do roteador e tamanhos do assistente fora do formulário | aceita | `422` (`validation_error`, `invalid_router` ou `invalid_agent`) |
+| `baseIds` com base inexistente ou interna | `422 base_not_found` / `internal_base` | **ainda não confere**: as bases chegam na fatia 3 |
+
+## Inteligência artificial (fatia 2)
+
+Contratos: `src/features/ai/types.ts` e `src/lib/api/mock/ai.ts` do front. Só o administrador (`usage:view`).
+
+- **Toda chamada de modelo passa pelo `ModelGateway`** (porta `LanguageModel` em `shared/domain/llm.py`). Ele lê o modelo principal e o reserva da etapa e tenta o principal. Se o principal falha, demora mais que `LLM_TIMEOUT_SECONDS` ou o provedor não tem chave, tenta o reserva. Cada tentativa vira uma linha em `llm_usage`, **sem texto**: empresa, conversa, execução, agente, etapa, provedor, **região**, modelo, tokens, latência, se foi reserva, erro, custo em reais, versão da tabela de preços e cotação usada.
+- **Orçamento:** com `onLimit = downgrade` e o gasto do mês acima do limite, a etapa passa a usar o modelo mais barato entre os provedores conectados. Com `alert`, só a tela avisa.
+- **Adaptadores** (SDKs oficiais, sem LangChain):
+  - Anthropic: saída estruturada por `output_config.format` e esforço por `output_config.effort`. Em `claude-opus-5-5` e `claude-sonnet-5-5`, liga também a reserva do próprio servidor da Anthropic para recusas por segurança (`fallbacks: "default"`).
+  - OpenAI: Chat Completions com Structured Outputs estrito.
+  - Gemini: `response_json_schema`.
+  - Erro, recusa, resposta cortada e JSON inválido viram um código curto (`timeout`, `rate_limited`, `refused`…), nunca o conteúdo.
+- **Chaves por empresa** (no MVP, cada empresa tem o seu painel). Antes de salvar, passam por uma chamada barata ao provedor (listar modelos) e ficam cifradas em `ai_provider_keys.key_enc`. A tela recebe só `prefixo••••últimos 4`. Remover a chave de um provedor em uso numa etapa responde `409 provider_in_use`.
+- **Catálogo e preços** em `modules/ai/domain/catalog.py`, versionados por data (`PRICE_VERSION`). O custo é calculado no backend e convertido para reais pela cotação do dia (abaixo). O `estimatedPer1k` usa a média de tokens por conversa da empresa nos últimos 30 dias, a partir de 20 conversas; antes disso, usa um perfil típico.
+- **Cotação do dólar** (`DailyRate`): PTAX de **venda** do Banco Central, guardada por dia em `exchange_rates`, com 5 casas decimais.
+  - É buscada na primeira chamada de modelo do dia, sem agendador. O Banco Central publica por volta das 13h (Brasília). Antes disso, e em fim de semana e feriado, vale a do último dia útil, e a busca é repetida no máximo uma vez por hora até sair a do dia.
+  - Se o Banco Central falhar ou passar de 3 segundos, vale a última cotação guardada. O atendimento espera no máximo esses 3 segundos, uma vez por hora. `USD_BRL_RATE` só vale enquanto não houver nenhuma cotação guardada.
+  - A consulta (API pública Olinda, sem chave) leva só um intervalo de datas, nenhum dado da empresa ou do cliente.
+  - Cada linha de `llm_usage` grava a cotação usada, então o custo de uma chamada não muda quando o dólar mudar depois.
+- **Etapas padrão** de uma empresa nova: Recepção e Assistentes em `claude-opus-5-5`, com `gpt-6.2-sol` de reserva; leitura de documentos em `text-embedding-3-small`; leitura de imagens em `claude-opus-5-5`. O administrador troca na tela.
+- **Uso por período:** os dias são contados no fuso da empresa (`company.timezone`). "Conversas" são as que começaram no período, e "resolvidas pela IA" são as que nunca foram transferidas. Quem conta é o módulo de conversas, pela porta `ConversationStats`.
+
+Onde a API difere do mock:
+
+| Situação | Mock | API |
+|---|---|---|
+| Ids dos modelos | `gpt-4.1`, `claude-sonnet`… | ids reais de hoje (`claude-opus-5-5`, `gpt-6.2-sol`, `gemini-3.8-flash`…). O contrato é texto livre |
+| Chave da Anthropic colada no OpenAI (as duas começam com `sk-`) | aceita | `422 invalid_key` |
+| Provedor fora do ar ao validar a chave | | `422 provider_unreachable` |
+| `stage` do corpo diferente do endereço | usa o do endereço | `422 stage_mismatch` |
+| Uso e custo | números gerados | agregados reais de `llm_usage` |
+
+## Privacidade (LGPD)
+
+Decisão da fatia 1: as portas ficam em `shared/domain/privacy.py` e os adaptadores em
+`shared/infrastructure/privacy/`, porque todos os módulos vão cifrar e redigir. Exportar e
+anonimizar os dados de um cliente (direitos do titular) vão para um `modules/privacy` depois.
+
+| Porta | Adaptador | Onde é usada hoje |
+|---|---|---|
+| `PiiRedactor` | regex com dígito verificador: CPF, CNPJ, cartão (Luhn), telefone brasileiro, e-mail | antes do agente (atendimento e simulador); filtro de logs |
+| `FieldCipher` | AES-256-GCM no formato `v1:` + base64, com o contexto `tabela.coluna:id` como dado associado | todo texto do cliente em repouso; chaves dos provedores de IA |
+| `BlindIndex` | HMAC-SHA256 de `empresa:canal` + identificador normalizado | achar o contato pelo telefone ou id |
+| `AuditLog` | tabela `audit_events`, só de inserção (um gatilho no banco recusa `UPDATE` e `DELETE`) | abrir conversa |
+
+| Tabela | Cifrado (`*_enc`) | Índice cego | Em claro |
+|---|---|---|---|
+| `contacts` | identificador no canal, nome | `handle_index` | canal, datas, quando recebeu o aviso |
+| `messages` | texto | | autor, nome de quem da equipe escreveu, rótulo do agente, data |
+| `handoffs` | nota | | origem, motivo, quem pediu, para quem foi |
+| `widget_sessions` | (só o SHA-256 do token) | | |
+| `audit_events` | nunca guarda conteúdo | | quem, quando, ação, conversa, contato, motivo |
+| `ai_provider_keys` | chave do provedor | | provedor, quando foi validada |
+| `llm_usage` | nunca guarda texto | | etapa, provedor, região, modelo, tokens, latência, custo |
+| `agent_runs` | nunca guarda texto | | resultado, motivo, intenções (nomes de agentes e confiança), passos, latência |
+
+- **Chaves:** `FIELD_CIPHER_KEY` e `BLIND_INDEX_KEY`, com 32 bytes em base64 e diferentes entre si. Em produção a API não sobe sem elas; fora de produção usa chaves fixas de desenvolvimento. Um texto cifrado copiado para outra linha ou coluna não decifra.
+- **Agente:** recebe só texto redigido (`[CPF_1]`, `[TELEFONE_1]`…), com o histórico redigido pelo mesmo mapa, no atendimento e no simulador. O prompt pede para repetir o marcador, nunca adivinhar o valor. Os marcadores são desfeitos na resposta, dentro da API. As diretrizes e instruções da empresa vão sem redação, porque são texto da empresa.
+- **Transferência internacional (regra 9):** nenhum provedor roda no Brasil. Cada chamada grava provedor e região em `llm_usage`: a região informada pela resposta (Anthropic) ou a padrão do provedor.
+- **Logs:** todo registro passa pelo redator (`LogRecordFactory`), inclusive o texto das exceções. Mesmo assim, não logue conteúdo.
+- **Auditoria:** abrir uma conversa com texto registra quem, quando e qual contato, **no máximo uma vez a cada 30 minutos** por pessoa e conversa, porque a tela atualiza a conversa aberta a cada 5 segundos. Abrir uma conversa da fila, que vem sem texto, não registra.
+- **Aviso de privacidade:** na primeira mensagem de cada contato, o assistente envia "Oi! Sou o Bidu, o seu assessor IA. Suas mensagens ficam guardadas para a gente te atender. Saiba mais em {link}." O nome e o link vêm de `chat_settings`, e o envio fica registrado em `contacts.privacy_notice_sent_at`. **O texto está pendente de validação jurídica.**
+
 ## Próximos módulos e suas portas
 
 | Módulo | Portas previstas | Adaptadores |
 |---|---|---|
-| `conversations` | `ConversationRepository`, `MessageSender` | SQL; envio pelo canal de origem |
-| `knowledge` | `DocumentRepository`, `FileStorage`, `TextExtractor` (PDF e OCR), `Embedder`, `VectorIndex` | SQL; disco ou S3/GCS; OCR do provedor; pgvector |
-| `agents` | `AgentConfigRepository`, `AgentRuntime` | SQL; **LangGraph** (roteador com saída estruturada, especialistas em paralelo com `Send`, `compose` e `guard` de transbordo) |
-| `ai` | `LLMProvider` (chat e saída estruturada), `UsageRecorder`, `PriceTable`, `SecretStore` | OpenAI, Gemini e Anthropic; tabela `llm_usage`; chaves cifradas |
+| `knowledge` | `DocumentRepository`, `FileStorage`, `TextExtractor` (PDF e OCR), `Embedder`, `VectorIndex` | SQL; disco ou S3/GCS; OCR e embeddings pelas etapas `ocr` e `embeddings` do `ModelGateway`; pgvector |
 | `channels` | `ChannelGateway` (enviar), `WebhookVerifier` (assinatura), `EventLog` | Telegram (`secret_token`), Twilio (`X-Twilio-Signature`), interno |
-| `reports` | consultas de leitura (sem portas de escrita) | SQL agregado |
+| `reports` | consultas de leitura (sem portas de escrita) | SQL agregado sobre `conversations`, `handoffs`, `agent_runs` e `llm_usage` |
 
 Pontos que já ficam decididos para esses módulos:
 
 - **Webhooks** entram por um caso de uso que confere a assinatura, **deduplica** pelo id do provedor (`update_id`, `MessageSid`) e enfileira. Envio sem confirmação vira `uncertain_delivery` e não é reenviado sozinho.
-- **Toda chamada de modelo** passa pelo `LLMProvider` e grava em `llm_usage` (empresa, conversa, agente, etapa, provedor, modelo, tokens, latência, se foi reserva, custo pela tabela de preços).
-- **Detecção de "falar com uma pessoa"** vem da intenção do roteador, nunca de palavra solta (o front tem o caso "frete para João Pessoa").
+- **Toda chamada de modelo** passa pelo `LanguageModel` (`ModelGateway`), inclusive embeddings e OCR. O `LLMProvider` ganha a chamada de embeddings na fatia 3.
+- **Conhecimento:** o especialista passa a filtrar o RAG pelas suas `baseIds` e pela validade, e as `sources` da resposta deixam de vir vazias. A regra "base interna nunca vai para agente" entra junto.
 
 ## Criando um módulo novo (checklist)
 
@@ -113,14 +287,24 @@ Pontos que já ficam decididos para esses módulos:
 
 | Pasta | O quê | Como |
 |---|---|---|
-| `tests/unit` | domínio, casos de uso, segurança | adaptadores em memória (`tests/fakes.py`) e relógio fixo |
+| `tests/unit` | domínio, casos de uso, segurança e privacidade (redator, cifra, índice cego, logs, modelo sem dado pessoal), o grafo do LangGraph e os adaptadores dos provedores | adaptadores em memória (`tests/fakes.py`), relógio fixo, um modelo falso (`brain`) e clientes falsos no lugar dos SDKs. **Nenhum teste chama provedor de verdade** |
 | `tests/api` | contrato HTTP: corpo em camelCase, cookie, códigos de erro | `httpx.ASGITransport` com o container em memória |
-| `tests/integration` | migrações, repositórios SQL e o fluxo completo com Argon2 | Postgres real, quando `TEST_DATABASE_URL` existe (o CI sobe um) |
+| `tests/integration` | migrações, repositórios SQL, nada em claro no banco (nem a chave do provedor), auditoria só de inserção, `llm_usage` e `agent_runs` sem texto e o fluxo completo do widget ao LangGraph | Postgres real, quando `TEST_DATABASE_URL` existe (o CI sobe um) |
 
 A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 
 ## Pendências conhecidas
 
-- Limite de tentativas no login (rate limit por e-mail e IP) antes de expor na internet.
+- Limite de tentativas no login (rate limit por e-mail e IP) antes de expor na internet. O widget já tem o dele.
+- O limite de requisições fica na memória do processo. Troque por Redis antes de rodar mais de uma réplica.
+- Tela no front para a empresa copiar o código do widget e cadastrar os sites permitidos, o nome do assistente e o link da política. Hoje isso só vem do seed (`wk_aurora_demo`, `http://localhost:3000`).
+- O script do widget (o que a empresa cola no site) ainda não existe. A API dele está pronta.
+- Envio por Telegram e WhatsApp: a resposta da equipe fica gravada e o envio é registrado como pendente, até a fatia de canais.
+- Decisões jurídicas da LGPD: texto do aviso de privacidade, prazo de retenção (sugestão de 180 dias), exportar e anonimizar os dados de um cliente, rotação das chaves. Nada disso foi decidido no código.
+- **Preços e ids dos modelos** (`catalog.py`) foram conferidos nas páginas dos provedores em 2026-12-01. Confira de novo antes de produção.
+- O widget responde na mesma requisição, depois do agente (alguns segundos com modelo de verdade). Se ficar lento, a resposta pode ir para uma fila; o widget já busca as mensagens novas sozinho.
+- Chaves de provedor por empresa. Se a plataforma ganhar um administrador global, as chaves podem passar a ser da plataforma, como diz o comentário no front.
+- Chave revogada depois de salva: a chamada falha e cai no reserva, mas a tela não mostra `status: error`. Falta marcar o provedor quando a chamada responder `auth_failed`.
+- Não há rota para encerrar conversa (modo `closed`).
 - Mensagens de validação do Pydantic (`details`) ainda em inglês; o `message` principal já é em português.
 - Admin global da plataforma: hoje o administrador pertence à empresa (MVP com um painel por empresa).

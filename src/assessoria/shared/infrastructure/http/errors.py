@@ -16,6 +16,7 @@ from assessoria.shared.domain.errors import (
     InvalidInput,
     NotAuthenticated,
     NotFound,
+    RateLimited,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,7 @@ _STATUS: list[tuple[type[DomainError], int]] = [
     (Forbidden, 403),
     (NotFound, 404),
     (Conflict, 409),
+    (RateLimited, 429),
 ]
 
 

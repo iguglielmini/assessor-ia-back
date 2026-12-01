@@ -9,9 +9,28 @@ import pytest
 from assessoria.config import Settings
 from assessoria.container import Container, build_container
 from assessoria.main import create_app
-from assessoria.scripts.seed import seed
+from assessoria.modules.ai.domain.models import ProviderId
+from assessoria.scripts.seed import seed, seed_agents, seed_conversations
 
-from .fakes import FixedClock, MemoryStore, MemoryUnitOfWork, PlainHasher, SequentialTokens
+from .fakes import (
+    AgentsStore,
+    AiStore,
+    ConversationStore,
+    FakeProvider,
+    FakeRateSource,
+    FixedClock,
+    MemoryAgentsUnitOfWork,
+    MemoryAiUnitOfWork,
+    MemoryAuditLog,
+    MemoryConversationUnitOfWork,
+    MemoryStore,
+    MemoryUnitOfWork,
+    PlainHasher,
+    RecordingSender,
+    SequentialTokens,
+    SpyAgent,
+    brain,
+)
 
 PASSWORDS = {
     "admin": ("italo.guglielmini@gmail.com", "demoAdmin"),
@@ -42,13 +61,74 @@ async def store() -> MemoryStore:
 
 
 @pytest.fixture
-def container(settings: Settings, store: MemoryStore, clock: FixedClock) -> Container:
+async def chats(clock: FixedClock) -> ConversationStore:
+    """Conversas em memória já com o chat da Aurora e as três conversas da API simulada."""
+    chats = ConversationStore()
+    await seed_conversations(lambda: MemoryConversationUnitOfWork(chats), clock.now())
+    return chats
+
+
+@pytest.fixture
+def audit() -> MemoryAuditLog:
+    return MemoryAuditLog()
+
+
+@pytest.fixture
+def agent() -> SpyAgent:
+    return SpyAgent()
+
+
+@pytest.fixture
+def sender() -> RecordingSender:
+    return RecordingSender()
+
+
+@pytest.fixture
+def ai_store() -> AiStore:
+    return AiStore()
+
+
+@pytest.fixture
+def llm() -> FakeProvider:
+    """Um só provedor falso atrás dos três. Responde como roteador e especialistas (`brain`)."""
+    return FakeProvider(brain)
+
+
+@pytest.fixture
+async def agents_store(clock: FixedClock) -> AgentsStore:
+    """Recepção e assistentes da Aurora, como na API simulada (versão 1 no ar)."""
+    store = AgentsStore()
+    await seed_agents(lambda: MemoryAgentsUnitOfWork(store), clock.now())
+    return store
+
+
+@pytest.fixture
+def container(
+    settings: Settings,
+    store: MemoryStore,
+    chats: ConversationStore,
+    audit: MemoryAuditLog,
+    agent: SpyAgent,
+    sender: RecordingSender,
+    clock: FixedClock,
+    ai_store: AiStore,
+    llm: FakeProvider,
+    agents_store: AgentsStore,
+) -> Container:
     return build_container(
         settings,
         uow=lambda: MemoryUnitOfWork(store),
+        conversations_uow=lambda: MemoryConversationUnitOfWork(chats),
+        audit=audit,
         hasher=PlainHasher(),
         tokens=SequentialTokens(),
         clock=clock,
+        agent=agent,
+        sender=sender,
+        ai_uow=lambda: MemoryAiUnitOfWork(ai_store),
+        llm_providers=dict.fromkeys(ProviderId, llm),
+        agents_uow=lambda: MemoryAgentsUnitOfWork(agents_store),
+        rate_source=FakeRateSource(),
     )
 
 

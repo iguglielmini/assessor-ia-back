@@ -1,0 +1,195 @@
+"""Domínio do multi-agente: roteador (Recepção), especialistas (Assistentes) e publicação.
+
+Tudo é editado como rascunho e publicado junto, numa versão imutável do conjunto. O atendimento
+de verdade só usa a versão publicada, então o roteador nunca aponta para um agente fora do ar.
+Os limites de tamanho são os mesmos dos formulários do front (`features/agents/types.ts`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime
+from enum import StrEnum
+
+from assessoria.shared.domain.errors import InvalidInput
+
+MAX_EXAMPLES = 20
+MAX_EXAMPLE_LENGTH = 200
+MAX_BASES = 20
+
+
+class Fallback(StrEnum):
+    """O que fazer quando nenhuma intenção passa da confiança mínima."""
+
+    ASK = "ask"
+    HANDOFF = "handoff"
+
+
+class PublishState(StrEnum):
+    NEW = "new"
+    CHANGED = "changed"
+    PUBLISHED = "published"
+
+
+@dataclass(frozen=True, slots=True)
+class HandoffRules:
+    #: Nenhum especialista achou como responder.
+    no_answer: bool
+    #: O cliente pediu para falar com uma pessoa.
+    customer_asks: bool
+    #: Quantas vezes seguidas o roteador pode não entender antes de transferir. 0 = desligado.
+    misunderstandings: int
+    #: O modelo falhou ou demorou demais.
+    tool_failure: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RouterConfig:
+    guidelines: str
+    fallback: Fallback
+    confidence_threshold: float
+    max_intents_per_message: int
+    handoff_rules: HandoffRules
+
+    def validated(self) -> RouterConfig:
+        guidelines = self.guidelines.strip()
+        if len(guidelines) < 10:
+            raise InvalidInput("Escreva o tom de voz e as regras gerais.", code="invalid_router")
+        if len(guidelines) > 2000:
+            raise InvalidInput("Use até 2.000 caracteres.", code="invalid_router")
+        if not 0.3 <= self.confidence_threshold <= 0.95:
+            raise InvalidInput("A certeza mínima vai de 0,3 a 0,95.", code="invalid_router")
+        if not 1 <= self.max_intents_per_message <= 3:
+            raise InvalidInput("Cada mensagem pode ter de 1 a 3 assuntos.", code="invalid_router")
+        if not 0 <= self.handoff_rules.misunderstandings <= 5:
+            raise InvalidInput("Use de 0 a 5 tentativas antes de passar para a equipe.", code="invalid_router")
+        return replace(self, guidelines=guidelines)
+
+
+@dataclass(frozen=True, slots=True)
+class SpecialistDraft:
+    name: str
+    #: Quando o roteador deve chamar este agente. É o principal sinal para detectar a intenção.
+    intent: str
+    examples: tuple[str, ...]
+    instructions: str
+    #: Bases de conhecimento que ele pode consultar (usadas a partir da fatia de conhecimento).
+    base_ids: tuple[str, ...]
+    can_handoff: bool
+    active: bool
+
+    def validated(self) -> SpecialistDraft:
+        name, intent, instructions = self.name.strip(), self.intent.strip(), self.instructions.strip()
+        if not 2 <= len(name) <= 40:
+            raise InvalidInput("Dê ao assistente um nome de 2 a 40 caracteres.", code="invalid_agent")
+        if len(intent) < 15:
+            raise InvalidInput("Descreva em uma frase sobre o que ele atende.", code="invalid_agent")
+        if len(intent) > 300:
+            raise InvalidInput("Use até 300 caracteres em sobre o que ele atende.", code="invalid_agent")
+        if len(instructions) < 20:
+            raise InvalidInput("Escreva como ele deve responder.", code="invalid_agent")
+        if len(instructions) > 4000:
+            raise InvalidInput("Use até 4.000 caracteres nas instruções.", code="invalid_agent")
+        examples = tuple(e.strip() for e in self.examples if e.strip())
+        if len(examples) > MAX_EXAMPLES or any(len(e) > MAX_EXAMPLE_LENGTH for e in examples):
+            raise InvalidInput(
+                f"Use até {MAX_EXAMPLES} frases de exemplo, com até {MAX_EXAMPLE_LENGTH} caracteres cada.",
+                code="invalid_agent",
+            )
+        if len(self.base_ids) > MAX_BASES:
+            raise InvalidInput(f"Escolha até {MAX_BASES} bases.", code="invalid_agent")
+        base_ids = tuple(dict.fromkeys(self.base_ids))
+        return replace(self, name=name, intent=intent, instructions=instructions, examples=examples, base_ids=base_ids)
+
+
+@dataclass(frozen=True, slots=True)
+class Specialist:
+    id: str
+    company_id: str
+    draft: SpecialistDraft
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedSpecialist:
+    id: str
+    draft: SpecialistDraft
+
+
+@dataclass(frozen=True, slots=True)
+class Publication:
+    """Foto do conjunto (roteador e especialistas) no momento em que foi colocado no ar."""
+
+    company_id: str
+    version: int
+    published_at: datetime
+    published_by: str
+    router: RouterConfig
+    specialists: tuple[PublishedSpecialist, ...]
+
+    def specialist(self, specialist_id: str) -> SpecialistDraft | None:
+        return next((s.draft for s in self.specialists if s.id == specialist_id), None)
+
+
+def state_of(draft: object, published: object | None) -> PublishState:
+    if published is None:
+        return PublishState.NEW
+    return PublishState.PUBLISHED if draft == published else PublishState.CHANGED
+
+
+DEFAULT_ROUTER = RouterConfig(
+    guidelines=(
+        "Atenda com tom simpático e direto, em frases curtas. Nunca invente preço, prazo ou política: "
+        "se não souber, diga que vai confirmar com a equipe."
+    ),
+    fallback=Fallback.ASK,
+    confidence_threshold=0.6,
+    max_intents_per_message=2,
+    handoff_rules=HandoffRules(no_answer=True, customer_asks=True, misunderstandings=2, tool_failure=True),
+)
+
+
+class Outcome(StrEnum):
+    ANSWERED = "answered"
+    ASKED = "asked"
+    HANDOFF = "handoff"
+
+
+class HandoffKind(StrEnum):
+    CUSTOMER_ASKED = "customer_asked"
+    #: Assunto não identificado, com o fallback configurado para transferir.
+    UNCLEAR = "unclear"
+    #: O roteador não entendeu várias vezes seguidas.
+    MISUNDERSTOOD = "misunderstood"
+    NO_ANSWER = "no_answer"
+    #: As instruções do especialista mandam transferir este caso.
+    SPECIALIST_ASKED = "specialist_asked"
+    TOOL_FAILURE = "tool_failure"
+
+
+@dataclass(frozen=True, slots=True)
+class IntentScore:
+    agent_id: str
+    agent_name: str
+    confidence: float
+    #: Passou da confiança mínima e foi chamado.
+    selected: bool
+
+
+@dataclass(frozen=True, slots=True)
+class AgentRun:
+    """Uma execução do agente (atendimento ou teste). Sem texto: só o caminho e os números."""
+
+    id: str
+    company_id: str
+    conversation_id: str | None
+    #: Versão publicada usada; None no teste do rascunho.
+    version: int | None
+    is_test: bool
+    outcome: Outcome
+    handoff: HandoffKind | None
+    intents: tuple[IntentScore, ...]
+    steps: int
+    latency_ms: int
+    created_at: datetime
+    error: str | None = None

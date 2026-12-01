@@ -1,0 +1,131 @@
+"""Toda chamada de modelo passa por aqui (CLAUDE.md, LGPD, regras 2 e 9).
+
+1. Lê o modelo principal e o reserva da etapa, as chaves e o orçamento da empresa.
+2. Com o orçamento estourado e `on_limit = downgrade`, usa o modelo mais barato da etapa.
+3. Tenta o principal; se ele falha, demora demais ou não tem chave, tenta o reserva.
+4. Cada tentativa vira uma linha em `llm_usage` (empresa, conversa, etapa, provedor, região,
+   modelo, tokens, latência, custo em reais), **sem o texto**.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+
+from assessoria.shared.domain.ids import new_id
+from assessoria.shared.domain.llm import CallContext, LlmRequest, LlmResult, ModelUnavailable
+from assessoria.shared.domain.ports import Clock
+
+from ..domain import catalog
+from ..domain.models import LlmUsage, ModelInfo, OnLimit, ProviderId, ProviderKey
+from .ports import AiUnitOfWorkFactory, LLMProvider, ProviderFailure, UsdBrl
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _Attempt:
+    model: ModelInfo
+    is_fallback: bool
+
+
+def month_start(now: datetime) -> datetime:
+    return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+class ModelGateway:
+    def __init__(
+        self,
+        uow: AiUnitOfWorkFactory,
+        providers: Mapping[ProviderId, LLMProvider],
+        clock: Clock,
+        rates: UsdBrl,
+        timeout_seconds: float,
+    ) -> None:
+        self._uow = uow
+        self._providers = providers
+        self._clock = clock
+        self._rates = rates
+        self._timeout = timeout_seconds
+
+    async def generate(self, ctx: CallContext, request: LlmRequest) -> LlmResult:
+        attempts, keys = await self._plan(ctx)
+        for attempt in attempts:
+            key = keys.get(attempt.model.provider)
+            if key is None:
+                await self._record(ctx, attempt, None, 0, "provider_not_connected")
+                continue
+            started = time.perf_counter()
+            try:
+                result = await self._providers[attempt.model.provider].generate(
+                    key.key, attempt.model.id, request, self._timeout
+                )
+            except ProviderFailure as failure:
+                # Só o código do erro: nada do texto enviado entra no log.
+                log.warning("modelo %s falhou (%s) na etapa %s", attempt.model.id, failure.kind, ctx.stage.value)
+                await self._record(ctx, attempt, None, _ms(started), failure.kind)
+                continue
+            await self._record(ctx, attempt, result, _ms(started), None)
+            return result
+        raise ModelUnavailable(ctx.stage.value)
+
+    async def _plan(self, ctx: CallContext) -> tuple[list[_Attempt], dict[ProviderId, ProviderKey]]:
+        async with self._uow() as uow:
+            keys = {k.provider: k for k in await uow.keys.list(ctx.company_id)}
+            stages = {s.stage: s for s in await uow.stages.list(ctx.company_id)}
+            budget = await uow.budgets.get(ctx.company_id)
+            over_budget = False
+            if budget is not None and budget.monthly_limit is not None and budget.on_limit is OnLimit.DOWNGRADE:
+                spent = await uow.usage.spent_since(ctx.company_id, month_start(self._clock.now()))
+                over_budget = spent >= budget.monthly_limit
+        config = stages.get(ctx.stage) or catalog.default_stage(ctx.company_id, ctx.stage)
+        if over_budget:
+            cheap = catalog.cheapest(ctx.stage, set(keys))
+            if cheap is not None:
+                return [_Attempt(cheap, False)], keys
+        attempts = []
+        for model_id, is_fallback in ((config.model_id, False), (config.fallback_model_id, True)):
+            info = catalog.model(model_id) if model_id else None
+            if info is not None:
+                attempts.append(_Attempt(info, is_fallback))
+        return attempts, keys
+
+    async def _record(
+        self, ctx: CallContext, attempt: _Attempt, result: LlmResult | None, latency_ms: int, error: str | None
+    ) -> None:
+        model = attempt.model
+        input_tokens = result.input_tokens if result else 0
+        output_tokens = result.output_tokens if result else 0
+        usd_brl = await self._rates.current()
+        cost = (model.cost_usd(input_tokens, output_tokens) * usd_brl).quantize(Decimal("0.000001"))
+        usage = LlmUsage(
+            id=new_id("lu"),
+            company_id=ctx.company_id,
+            stage=ctx.stage,
+            provider=model.provider,
+            model_id=model.id,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            latency_ms=latency_ms,
+            is_fallback=attempt.is_fallback,
+            cost_brl=cost,
+            price_version=catalog.PRICE_VERSION,
+            usd_brl=usd_brl,
+            created_at=self._clock.now(),
+            conversation_id=ctx.conversation_id,
+            run_id=ctx.run_id,
+            agent_id=ctx.agent_id,
+            region=(result.region if result else None) or catalog.DEFAULT_REGION[model.provider],
+            error=error,
+        )
+        async with self._uow() as uow:
+            await uow.usage.add(usage)
+            await uow.commit()
+
+
+def _ms(started: float) -> int:
+    return round((time.perf_counter() - started) * 1000)

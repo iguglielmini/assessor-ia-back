@@ -5,7 +5,8 @@ Regras (as mesmas que o front mostra antes de tentar):
 - ninguém altera o próprio perfil ou acesso;
 - a empresa nunca fica sem um administrador ativo;
 - e-mail é único;
-- desativar ou redefinir a senha derruba as sessões abertas da pessoa.
+- desativar ou redefinir a senha derruba as sessões abertas da pessoa;
+- desativar devolve para a fila as conversas que estavam com a pessoa.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from assessoria.shared.domain.ports import Clock
 
 from ..domain.models import Actor, User
 from ..domain.password_policy import check_password
-from .ports import PasswordHasher, UnitOfWork, UnitOfWorkFactory
+from .ports import AssignmentReleaser, PasswordHasher, UnitOfWork, UnitOfWorkFactory
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,10 +45,17 @@ class Assignee:
 
 
 class TeamService:
-    def __init__(self, uow: UnitOfWorkFactory, hasher: PasswordHasher, clock: Clock) -> None:
+    def __init__(
+        self,
+        uow: UnitOfWorkFactory,
+        hasher: PasswordHasher,
+        clock: Clock,
+        releaser: AssignmentReleaser | None = None,
+    ) -> None:
         self._uow = uow
         self._hasher = hasher
         self._clock = clock
+        self._releaser = releaser
 
     async def list_members(self, actor: Actor) -> Sequence[User]:
         _require(actor, Permission.TEAM_MANAGE)
@@ -107,6 +115,7 @@ class TeamService:
                         code="last_admin",
                     )
 
+            loses_access = user.active and patch.active is False
             changes: dict[str, object] = {}
             if patch.role is not None:
                 changes["role"] = patch.role
@@ -117,7 +126,10 @@ class TeamService:
             if patch.active is False:
                 await uow.sessions.revoke_all_for_user(user.id, self._clock.now())
             await uow.commit()
-            return user
+        if loses_access and self._releaser is not None:
+            # Depois do commit: o acesso já caiu; devolver as conversas é idempotente e pode ser refeito.
+            await self._releaser.release_assignments(user.company_id, user.id, user.name)
+        return user
 
     async def reset_password(self, actor: Actor, member_id: str, temporary_password: str) -> User:
         _require(actor, Permission.TEAM_MANAGE)

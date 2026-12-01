@@ -56,3 +56,10 @@ class Conflict(DomainError):
 
     code = "conflict"
     default_message = "Isso mudou enquanto você editava. Atualize e tente de novo."
+
+
+class RateLimited(DomainError):
+    """Muitas requisições num intervalo curto (429)."""
+
+    code = "rate_limited"
+    default_message = "Muitas mensagens em pouco tempo. Espere um pouco e tente de novo."

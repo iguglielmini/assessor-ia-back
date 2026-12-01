@@ -100,9 +100,7 @@ class HandoffRow(Base):
     origin: Mapped[str] = mapped_column(String(8))
     reason: Mapped[str] = mapped_column(String(32))
     note_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
-    requested_by_user_id: Mapped[str | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
-    )
+    requested_by_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     requested_by_name: Mapped[str | None] = mapped_column(String(80), nullable=True)
     assigned_to_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     at: Mapped[datetime] = mapped_column(UtcDateTime())

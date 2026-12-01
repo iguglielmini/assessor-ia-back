@@ -1,7 +1,9 @@
 """Aplicação FastAPI.
 
 O front chama `/api/*` e o Next reescreve para esta API (sem o prefixo), no mesmo domínio:
-por isso não há CORS, e o cookie de sessão é de primeira parte.
+por isso não há CORS, e o cookie de sessão é de primeira parte. A exceção é o widget
+(`/widget/*`), que roda no site de cada empresa: ali o CORS vale só para os sites que a
+empresa cadastrou.
 """
 
 from __future__ import annotations
@@ -13,8 +15,13 @@ from fastapi import FastAPI
 
 from .config import Settings
 from .container import Container, build_container
+from .modules.agents.adapters.inbound.http import router as agents_router
+from .modules.ai.adapters.inbound.http import router as ai_router
+from .modules.conversations.adapters.inbound.http import router as conversations_router
+from .modules.conversations.adapters.inbound.http import widget_router
 from .modules.identity.adapters.inbound.http import auth_router, team_router
 from .shared.infrastructure.http.errors import install_error_handlers
+from .shared.infrastructure.privacy.logging import install_log_redaction
 
 
 def create_app(container: Container | None = None, settings: Settings | None = None) -> FastAPI:
@@ -37,6 +44,8 @@ def create_app(container: Container | None = None, settings: Settings | None = N
     )
     app.state.container = app_container
     install_error_handlers(app)
+    # Segunda barreira (LGPD): nenhum log sai com CPF, telefone, e-mail ou cartão.
+    install_log_redaction(app_container.redactor)
 
     @app.get("/health", tags=["infra"])
     async def health() -> dict[str, str]:
@@ -44,6 +53,11 @@ def create_app(container: Container | None = None, settings: Settings | None = N
 
     app.include_router(auth_router.router)
     app.include_router(team_router.router)
+    app.include_router(conversations_router.router)
+    app.include_router(widget_router.router)
+    app.include_router(ai_router.router)
+    app.include_router(agents_router.router)
+    widget_router.install_widget_cors(app)
     return app
 
 

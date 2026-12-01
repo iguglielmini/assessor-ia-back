@@ -1,0 +1,267 @@
+"""Adaptadores dos provedores de modelo, cada um com o SDK oficial.
+
+- Anthropic: Messages API, saída estruturada por `output_config.format` e esforço por
+  `output_config.effort`. Nos modelos que aceitam, liga a reserva do próprio servidor para recusas
+  (`fallbacks: "default"`); a reserva entre provedores é do `ModelGateway`.
+- OpenAI: Chat Completions com Structured Outputs (`response_format` com `json_schema` estrito).
+- Gemini: `generate_content` com `response_json_schema`.
+
+Nenhum adaptador loga o conteúdo: só o código curto do erro sobe, como `ProviderFailure`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal
+
+import anthropic
+import openai
+from anthropic.types.beta import BetaMessageParam, BetaOutputConfigParam
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
+from openai.types.chat import ChatCompletionMessageParam
+
+from assessoria.modules.ai.application.ports import KeyRejected, ProviderFailure
+from assessoria.shared.domain.llm import LlmRequest, LlmResult
+
+#: Modelos da Anthropic que aceitam a reserva no servidor quando recusam por segurança.
+_SERVER_FALLBACK_MODELS = frozenset({"claude-opus-5-5", "claude-sonnet-5-5"})
+_SERVER_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+#: Tempo para validar uma chave (uma listagem de modelos).
+KEY_CHECK_SECONDS = 15.0
+
+
+def _cached[C](factory: Callable[[str], C]) -> Callable[[str], C]:
+    """Um cliente por chave, reaproveitado entre chamadas (cada cliente mantém um pool de conexões)."""
+    clients: dict[str, C] = {}
+
+    def get(key: str) -> C:
+        if key not in clients:
+            clients[key] = factory(key)
+        return clients[key]
+
+    return get
+
+
+async def _within[T](seconds: float, call: Awaitable[T]) -> T:
+    try:
+        async with asyncio.timeout(seconds):
+            return await call
+    except TimeoutError:
+        raise ProviderFailure("timeout") from None
+
+
+def _parse(text: str, request: LlmRequest) -> dict[str, Any] | None:
+    if request.schema is None:
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        raise ProviderFailure("invalid_output") from None
+    if not isinstance(data, dict):
+        raise ProviderFailure("invalid_output")
+    return data
+
+
+# ---------- Anthropic ----------
+
+
+def _anthropic_kind(error: anthropic.APIError) -> str:
+    if isinstance(error, anthropic.APITimeoutError):
+        return "timeout"
+    if isinstance(error, anthropic.APIConnectionError):
+        return "connection_error"
+    if isinstance(error, anthropic.RateLimitError):
+        return "rate_limited"
+    if isinstance(error, anthropic.AuthenticationError | anthropic.PermissionDeniedError):
+        return "auth_failed"
+    return "provider_error"
+
+
+class AnthropicProvider:
+    def __init__(self, client: Callable[[str], anthropic.AsyncAnthropic] | None = None) -> None:
+        self._client = _cached(client or (lambda key: anthropic.AsyncAnthropic(api_key=key, max_retries=1)))
+
+    async def generate(self, key: str, model_id: str, request: LlmRequest, time_limit: float) -> LlmResult:
+        output: BetaOutputConfigParam = {"effort": request.effort.value}
+        if request.schema is not None:
+            output["format"] = {"type": "json_schema", "schema": request.schema}
+        messages: list[BetaMessageParam] = []
+        for m in request.messages:
+            if m.role == "user":
+                messages.append({"role": "user", "content": m.text})
+            else:
+                messages.append({"role": "assistant", "content": m.text})
+        server_fallback = model_id in _SERVER_FALLBACK_MODELS
+        fallbacks: Literal["default"] | anthropic.Omit = "default" if server_fallback else anthropic.omit
+        try:
+            response = await _within(
+                time_limit,
+                self._client(key).beta.messages.create(
+                    model=model_id,
+                    max_tokens=request.max_tokens,
+                    system=request.system,
+                    messages=messages,
+                    output_config=output,
+                    betas=[_SERVER_FALLBACK_BETA] if server_fallback else anthropic.omit,
+                    fallbacks=fallbacks,
+                ),
+            )
+        except anthropic.APIError as error:
+            raise ProviderFailure(_anthropic_kind(error)) from None
+        if response.stop_reason == "refusal":
+            raise ProviderFailure("refused")
+        if response.stop_reason == "max_tokens":
+            raise ProviderFailure("truncated")
+        text = "".join(block.text for block in response.content if block.type == "text")
+        usage = response.usage
+        return LlmResult(
+            text=text,
+            input_tokens=usage.input_tokens + (usage.cache_read_input_tokens or 0),
+            output_tokens=usage.output_tokens,
+            data=_parse(text, request),
+            region=usage.inference_geo,
+        )
+
+    async def check_key(self, key: str) -> None:
+        try:
+            await _within(KEY_CHECK_SECONDS, self._client(key).models.list(limit=1))
+        except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
+            raise KeyRejected() from None
+        except anthropic.APIError as error:
+            raise ProviderFailure(_anthropic_kind(error)) from None
+
+
+# ---------- OpenAI ----------
+
+
+def _openai_kind(error: openai.APIError) -> str:
+    if isinstance(error, openai.APITimeoutError):
+        return "timeout"
+    if isinstance(error, openai.APIConnectionError):
+        return "connection_error"
+    if isinstance(error, openai.RateLimitError):
+        return "rate_limited"
+    if isinstance(error, openai.AuthenticationError | openai.PermissionDeniedError):
+        return "auth_failed"
+    return "provider_error"
+
+
+class OpenAIProvider:
+    def __init__(self, client: Callable[[str], openai.AsyncOpenAI] | None = None) -> None:
+        self._client = _cached(client or (lambda key: openai.AsyncOpenAI(api_key=key, max_retries=1)))
+
+    async def generate(self, key: str, model_id: str, request: LlmRequest, time_limit: float) -> LlmResult:
+        messages: list[ChatCompletionMessageParam] = [{"role": "system", "content": request.system}]
+        for m in request.messages:
+            if m.role == "user":
+                messages.append({"role": "user", "content": m.text})
+            else:
+                messages.append({"role": "assistant", "content": m.text})
+        extra: dict[str, Any] = {}
+        if request.schema is not None:
+            extra["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "resposta", "schema": request.schema, "strict": True},
+            }
+        try:
+            response = await _within(
+                time_limit,
+                self._client(key).chat.completions.create(
+                    model=model_id,
+                    messages=messages,
+                    max_completion_tokens=request.max_tokens,
+                    **extra,
+                ),
+            )
+        except openai.APIError as error:
+            raise ProviderFailure(_openai_kind(error)) from None
+        choice = response.choices[0]
+        if choice.finish_reason == "content_filter" or choice.message.refusal:
+            raise ProviderFailure("refused")
+        if choice.finish_reason == "length":
+            raise ProviderFailure("truncated")
+        text = choice.message.content or ""
+        usage = response.usage
+        return LlmResult(
+            text=text,
+            input_tokens=usage.prompt_tokens if usage else 0,
+            output_tokens=usage.completion_tokens if usage else 0,
+            data=_parse(text, request),
+        )
+
+    async def check_key(self, key: str) -> None:
+        try:
+            await _within(KEY_CHECK_SECONDS, self._client(key).models.list())
+        except (openai.AuthenticationError, openai.PermissionDeniedError):
+            raise KeyRejected() from None
+        except openai.APIError as error:
+            raise ProviderFailure(_openai_kind(error)) from None
+
+
+# ---------- Gemini ----------
+
+
+_GEMINI_ROLE = {"user": "user", "assistant": "model"}
+_GEMINI_REFUSED = (genai_types.FinishReason.SAFETY, genai_types.FinishReason.PROHIBITED_CONTENT)
+
+
+def _gemini_kind(error: genai_errors.APIError) -> str:
+    if error.code == 429:
+        return "rate_limited"
+    if error.code in (401, 403):
+        return "auth_failed"
+    return "provider_error"
+
+
+class GeminiProvider:
+    def __init__(self, client: Callable[[str], genai.Client] | None = None) -> None:
+        self._client = _cached(client or (lambda key: genai.Client(api_key=key)))
+
+    async def generate(self, key: str, model_id: str, request: LlmRequest, time_limit: float) -> LlmResult:
+        contents = [
+            genai_types.Content(role=_GEMINI_ROLE[m.role], parts=[genai_types.Part(text=m.text)])
+            for m in request.messages
+        ]
+        config = genai_types.GenerateContentConfig(
+            system_instruction=request.system,
+            max_output_tokens=request.max_tokens,
+            response_mime_type="application/json" if request.schema is not None else None,
+            response_json_schema=request.schema,
+        )
+        try:
+            response = await _within(
+                time_limit,
+                self._client(key).aio.models.generate_content(model=model_id, contents=contents, config=config),
+            )
+        except genai_errors.APIError as error:
+            raise ProviderFailure(_gemini_kind(error)) from None
+        candidate = response.candidates[0] if response.candidates else None
+        finish = candidate.finish_reason if candidate else None
+        if candidate is None or finish in _GEMINI_REFUSED:
+            raise ProviderFailure("refused")
+        if finish == genai_types.FinishReason.MAX_TOKENS:
+            raise ProviderFailure("truncated")
+        text = response.text or ""
+        usage = response.usage_metadata
+        output_tokens = ((usage.candidates_token_count or 0) + (usage.thoughts_token_count or 0)) if usage else 0
+        return LlmResult(
+            text=text,
+            input_tokens=(usage.prompt_token_count or 0) if usage else 0,
+            output_tokens=output_tokens,
+            data=_parse(text, request),
+        )
+
+    async def check_key(self, key: str) -> None:
+        try:
+            await _within(KEY_CHECK_SECONDS, self._client(key).aio.models.list(config={"page_size": 1}))
+        except genai_errors.ClientError as error:
+            # A chave inválida volta como 400 (API_KEY_INVALID), não como 401.
+            if error.code in (400, 401, 403):
+                raise KeyRejected() from None
+            raise ProviderFailure(_gemini_kind(error)) from None
+        except genai_errors.APIError as error:
+            raise ProviderFailure(_gemini_kind(error)) from None

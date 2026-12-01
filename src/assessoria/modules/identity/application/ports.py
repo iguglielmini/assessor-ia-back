@@ -11,6 +11,9 @@ from datetime import datetime
 from types import TracebackType
 from typing import Protocol, Self
 
+# Reexportado: a porta passou para `shared` porque o widget também emite tokens.
+from assessoria.shared.domain.ports import TokenGenerator as TokenGenerator
+
 from ..domain.models import Company, Session, User
 
 
@@ -60,8 +63,7 @@ class PasswordHasher(Protocol):
     def verify(self, password_hash: str, password: str) -> bool: ...
 
 
-class TokenGenerator(Protocol):
-    """Gera o token de sessão e o hash guardado no banco."""
+class AssignmentReleaser(Protocol):
+    """Devolve para a fila as conversas de quem perdeu o acesso (implementado pelo módulo de conversas)."""
 
-    def new_token(self) -> str: ...
-    def hash(self, token: str) -> str: ...
+    async def release_assignments(self, company_id: str, user_id: str, user_name: str) -> int: ...

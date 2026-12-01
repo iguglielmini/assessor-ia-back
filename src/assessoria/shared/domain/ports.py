@@ -15,3 +15,10 @@ class Clock(Protocol):
 class SystemClock:
     def now(self) -> datetime:
         return datetime.now(UTC)
+
+
+class TokenGenerator(Protocol):
+    """Gera tokens de sessão (login e widget) e o hash guardado no banco."""
+
+    def new_token(self) -> str: ...
+    def hash(self, token: str) -> str: ...

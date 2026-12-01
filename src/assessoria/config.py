@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import timedelta
+from decimal import Decimal
 from functools import cached_property
 from typing import Literal
 
@@ -33,6 +34,12 @@ class Settings(BaseSettings):
     #: Chat do site (widget): validade do token do visitante e limite de requisições por minuto.
     widget_session_ttl_days: int = 30
     widget_rate_limit_per_minute: int = 30
+
+    #: Cotação de reserva, usada só enquanto não houver nenhuma PTAX guardada (a do dia vem do Banco
+    #: Central, em `exchange_rates`). Cada linha de `llm_usage` guarda a cotação usada.
+    usd_brl_rate: Decimal = Decimal("5.50")
+    #: Tempo máximo de cada chamada de modelo antes de tentar o modelo reserva.
+    llm_timeout_seconds: float = 25.0
 
     @model_validator(mode="after")
     def _production_needs_keys(self) -> Settings:
