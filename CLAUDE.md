@@ -1,0 +1,111 @@
+# AssessorIA (backend)
+
+Plataforma multiagente de atendimento para qualquer tipo de empresa. O cliente final escreve pelo
+WhatsApp (Twilio), pelo Telegram ou pelo chat interno. Uma recepção (roteador) entende o assunto,
+passa para assistentes especialistas que respondem com base no conhecimento da empresa e, quando
+não resolve, transfere para uma pessoa da equipe. Os dados de demonstração são da Aurora Calçados.
+
+Este repositório é a API em **Python 3.13 + FastAPI**. O front (Next.js 16) fica em
+`../assessoria-ia-front` e já tem todas as telas prontas, funcionando contra uma API simulada.
+
+## Leia antes de mexer
+
+- `docs/ARCHITECTURE.md` (deste repo): arquitetura, direção das dependências, contratos, checklist de módulo novo.
+- `../assessoria-ia-front/docs/ARCHITECTURE.md`: os contratos de cada tela.
+- `../assessoria-ia-front/src/lib/api/mock/`: a API simulada. **É a especificação viva do contrato.** Rotas, formatos, códigos de erro e regras que a API real precisa reproduzir estão ali. Os tipos e schemas zod ficam em `../assessoria-ia-front/src/features/<feature>/types.ts`.
+- `../assessoria-ia-front/src/lib/permissions.ts` espelha `src/assessoria/shared/domain/permissions.py`. Mudou um, muda o outro.
+
+## Arquitetura (resumo; detalhes no docs/ARCHITECTURE.md)
+
+Hexagonal **por módulo**, em `src/assessoria/modules/<modulo>/`:
+
+```
+domain/            entidades e regras puras (dataclasses), sem framework
+application/       serviço com os casos de uso + ports.py (Protocols)
+adapters/inbound/http/   rotas FastAPI e schemas Pydantic (CamelModel)
+adapters/outbound/       SQLAlchemy, SDKs, segurança: implementam as portas
+```
+
+Regras que não se quebram:
+
+- `domain` e `application` nunca importam FastAPI, SQLAlchemy, Pydantic nem SDK de provedor.
+- `container.py` é o único lugar que conhece as duas pontas (raiz de composição).
+- Porta só nasce quando existe uma segunda implementação real ou um teste que precisa dela. Nada de abstração especulativa.
+- Transação pela `UnitOfWork`: sem `commit()`, nada é gravado.
+- Erros de negócio são `DomainError` (`InvalidInput`, `NotAuthenticated`, `Forbidden`, `NotFound`, `Conflict`) com um `code` estável. Viram `{code, message, details}` com mensagem em português.
+- **Multiempresa:** toda consulta filtra por `company_id` do `Actor`. Registro de outra empresa responde `404` (não `403`), para não revelar que existe.
+
+Contratos HTTP: JSON em camelCase, datas em UTC com `Z`, sessão no cookie httpOnly
+`assessoria_session` (o banco guarda só o SHA-256 do token). O front chama `/api/*` e o Next
+reescreve para esta API sem o prefixo, então não há CORS.
+
+## Estado atual
+
+- Pronto: `modules/identity` (login, sessão, primeiro acesso, equipe), seed da Aurora, migração `0001_identidade`.
+- Próximos, nesta ordem (fatias verticais, cada uma termina com o front ligado sem mock):
+  1. `conversations` + chat interno como canal + agente provisório por regra simples
+  2. `agents` (LangGraph) + `ai` (OpenAI, Gemini e Anthropic atrás de `LLMProvider`, registro em `llm_usage`)
+  3. `knowledge` (upload, extração, trechos, pgvector)
+  4. `channels` externos: Telegram, depois WhatsApp pelo Twilio Sandbox; limite de tentativas no login
+  5. `reports` (Painel) e uso/custo de IA
+- A camada de privacidade (LGPD, abaixo) nasce na fatia 1 e acompanha todas as outras.
+
+## Privacidade e LGPD
+
+O AssessorIA trata dados pessoais de **clientes das empresas** (nome, telefone, id do Telegram,
+e-mail, e o que vier escrito nas mensagens: CPF, endereço, número de pedido, às vezes dado de
+saúde ou financeiro). Juridicamente, a empresa cliente é a **controladora** e a AssessorIA é a
+**operadora**. Os provedores de IA são suboperadores, e alguns ficam fora do Brasil.
+Toda decisão de produto aqui precisa respeitar isso. As regras técnicas abaixo são obrigatórias
+em código novo; o que for decisão jurídica fica marcado como pendente para validar com quem
+cuida do jurídico, e não deve ser inventado.
+
+### Módulo `privacy` (em `shared` ou `modules/privacy`, decidir na fatia 1)
+
+Portas:
+
+| Porta | Faz | Adaptador inicial |
+|---|---|---|
+| `PiiRedactor` | acha e troca dados pessoais por marcadores (`[CPF_1]`, `[TELEFONE_1]`, `[EMAIL_1]`, `[CARTAO_1]`, `[CNPJ_1]`) e devolve o mapa para desfazer | regex com validação de dígito verificador (CPF, CNPJ, Luhn para cartão) |
+| `FieldCipher` | cifra e decifra campos sensíveis em repouso | AES-256-GCM com chave da variável de ambiente; troca por KMS depois sem mexer no domínio |
+| `BlindIndex` | permite buscar por telefone ou e-mail sem guardar em claro | HMAC-SHA256 com chave própria, separada da chave de cifra |
+| `AuditLog` | registra quem acessou ou exportou dado pessoal | tabela só de inserção (`audit_events`) |
+
+Regras:
+
+1. **Minimização.** Guarde só o que o atendimento precisa. Identificador do cliente no canal (telefone, chat id) fica cifrado (`FieldCipher`) e com índice cego (`BlindIndex`) para achar a conversa.
+2. **Nada de dado pessoal indo para modelo sem necessidade.** Todo texto que vai para um `LLMProvider` passa antes pelo `PiiRedactor`. Se o assistente precisar devolver o dado (ex.: confirmar o CPF), os marcadores são desfeitos **depois** da resposta, dentro da nossa API. O registro em `llm_usage` nunca guarda o texto, só metadados.
+3. **Logs limpos.** Nenhum log, exceção ou métrica carrega conteúdo de mensagem, telefone, e-mail, token ou chave. Use um filtro de logging que aplica o `PiiRedactor` como segunda barreira, mas não confie nele: não logue payload.
+4. **Mensagens em repouso.** O texto original fica cifrado no banco. A tela de Conversas recebe o texto decifrado apenas para quem tem permissão de ver aquela conversa (funcionário só as que assumiu; gerente e admin, todas da empresa).
+5. **Auditoria.** Abrir uma conversa, exportar dados de um cliente e apagar dados geram um `AuditLog` com quem, quando, empresa, cliente e motivo. O log de auditoria nunca guarda o conteúdo.
+6. **Direitos do titular (art. 18).** Casos de uso para a empresa atender um pedido do cliente final: **exportar** tudo de um cliente (JSON) e **anonimizar** (apaga identificadores e conteúdo, mantém números agregados para o Painel). Só admin, sempre auditado.
+7. **Retenção.** Cada empresa tem um prazo de guarda das conversas (padrão sugerido 180 dias, configurável). Um job anonimiza o que passou do prazo. O prazo padrão é pendência jurídica.
+8. **Transparência.** Na primeira mensagem de um cliente em cada canal, o agente envia um aviso curto de privacidade, com texto configurável pela empresa, e o envio fica registrado. O texto é pendência jurídica.
+9. **Transferência internacional.** Cada chamada de modelo registra provedor e região em `llm_usage`, para a empresa saber para onde o dado foi. A tela de IA já mostra os provedores; a escolha de provedor é da empresa.
+10. **Conhecimento.** Documento enviado à base passa pelo `PiiRedactor` antes de virar trecho e embedding; se tiver dado pessoal, a API avisa (o front pode mostrar o aviso).
+11. **Segredos.** Chaves de provedor de IA, tokens de bot e credenciais do Twilio ficam cifrados (`FieldCipher`) e nunca voltam inteiros para o front (só os 4 últimos caracteres).
+12. **Testes de privacidade são obrigatórios:** redator com casos reais e falsos positivos (CPF inválido não é CPF), cifra e índice cego, garantia de que o fake do `LLMProvider` nunca recebe dado pessoal, e de que logs capturados não têm o conteúdo.
+
+## Comandos
+
+```bash
+make install        # uv sync
+make db             # Postgres com pgvector no Docker
+make migrate        # alembic upgrade head
+make seed           # Aurora e pessoas de demonstração
+make dev            # API em http://localhost:8000 (docs em /docs)
+make test           # pytest com cobertura (falha abaixo de 90%)
+make check          # lint, mypy estrito e todos os testes (o que o CI roda)
+```
+
+Migração nova: `uv run alembic revision --autogenerate -m "..."`, revise o arquivo gerado e
+tire dele qualquer import da aplicação.
+
+## Padrões do time
+
+- Cobertura mínima de **90%**; ruff e mypy estrito precisam passar.
+- Testes: casos de uso com fakes em memória (`tests/fakes.py`) em `tests/unit`, contrato HTTP em `tests/api`, SQL real em `tests/integration` (só roda com `TEST_DATABASE_URL`).
+- Textos para o usuário (mensagens de erro, avisos) em português simples, como as telas do front.
+- Antes de implementar uma fatia, apresente um plano curto (tabelas, rotas, portas, testes) e espere aprovação.
+- Não faça commit nem push sem pedido explícito. Nunca commite `.env`.
+- Ao terminar, atualize `docs/ARCHITECTURE.md` (rotas atendidas, regras novas, pendências).

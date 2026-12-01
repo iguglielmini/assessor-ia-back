@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import timedelta
 from functools import cached_property
 from typing import Literal
 
+from pydantic import SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .shared.infrastructure.privacy.crypto import decode_key
 
 
 class Settings(BaseSettings):
@@ -21,6 +25,25 @@ class Settings(BaseSettings):
     #: Em produção, o cookie só trafega por HTTPS.
     cookie_secure: bool = False
 
+    #: Chaves de privacidade (base64, 32 bytes), separadas: vazar uma não abre a outra.
+    #: Fora de produção, sem a variável, usa uma chave fixa de desenvolvimento.
+    field_cipher_key: SecretStr | None = None
+    blind_index_key: SecretStr | None = None
+
+    #: Chat do site (widget): validade do token do visitante e limite de requisições por minuto.
+    widget_session_ttl_days: int = 30
+    widget_rate_limit_per_minute: int = 30
+
+    @model_validator(mode="after")
+    def _production_needs_keys(self) -> Settings:
+        if self.is_production:
+            missing = [name for name in ("field_cipher_key", "blind_index_key") if getattr(self, name) is None]
+            if missing:
+                raise ValueError(f"defina {', '.join(m.upper() for m in missing)} em produção")
+            if self.field_cipher_key == self.blind_index_key:
+                raise ValueError("FIELD_CIPHER_KEY e BLIND_INDEX_KEY precisam ser diferentes")
+        return self
+
     @cached_property
     def session_ttl(self) -> timedelta:
         return timedelta(hours=self.session_ttl_hours)
@@ -28,3 +51,17 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
+
+    @cached_property
+    def cipher_key(self) -> bytes:
+        return _key(self.field_cipher_key, "assessoria-dev-field-cipher")
+
+    @cached_property
+    def index_key(self) -> bytes:
+        return _key(self.blind_index_key, "assessoria-dev-blind-index")
+
+
+def _key(value: SecretStr | None, dev_seed: str) -> bytes:
+    if value is None:
+        return hashlib.sha256(dev_seed.encode()).digest()
+    return decode_key(value.get_secret_value())

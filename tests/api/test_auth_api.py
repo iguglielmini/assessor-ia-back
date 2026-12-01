@@ -6,6 +6,7 @@ import pytest
 from assessoria.config import Settings
 from assessoria.container import Container
 from assessoria.main import create_app
+from assessoria.shared.infrastructure.privacy.crypto import generate_key
 
 Login = Callable[[str], Awaitable[httpx.Response]]
 
@@ -71,7 +72,8 @@ async def test_rota_inexistente_saude_e_docs(client: httpx.AsyncClient, containe
     assert (missing.status_code, missing.json()["code"]) == (404, "not_found")
     assert (await client.get("/docs")).status_code == 200
 
-    prod = create_app(container, Settings(environment="production"))
+    keys = {"field_cipher_key": generate_key(), "blind_index_key": generate_key()}
+    prod = create_app(container, Settings(environment="production", **keys))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=prod), base_url="http://t") as c:
         assert (await c.get("/docs")).status_code == 404
         assert (await c.get("/openapi.json")).status_code == 404
