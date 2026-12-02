@@ -10,6 +10,8 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Pipeline em estágios: qualidade → build da imagem Docker → testes e cobertura. Cada estágio só
+# começa se o anterior passou; o erro mais barato (lint) aparece primeiro.
 jobs:
   qualidade:
     name: Qualidade (lint, formatação e tipos)
@@ -29,6 +31,8 @@ jobs:
 
   testes:
     name: Testes e cobertura (mínimo 90%)
+    # Estágio 3: só roda se a qualidade passou e a imagem montou e subiu.
+    needs: docker
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -66,3 +70,57 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql+asyncpg://assessoria:assessoria@localhost:5432/assessoria_test
         run: uv run pytest --cov --cov-fail-under=90 --cov-report=xml
+
+  docker:
+    name: Build e subida da imagem Docker
+    # Estágio 2: só roda se a qualidade passou. Se a imagem nem monta, não adianta rodar os testes.
+    needs: qualidade
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: assessoria
+          POSTGRES_PASSWORD: assessoria
+          POSTGRES_DB: assessoria
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U assessoria"
+          --health-interval 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build da imagem
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: assessoria-api:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Sobe o container como em produção: aplica as migrações num banco vazio e abre a API.
+      - name: Sobe o container e confere o /health
+        run: |
+          docker run -d --name api --network host \
+            -e DATABASE_URL=postgresql+asyncpg://assessoria:assessoria@localhost:5432/assessoria \
+            -e ENVIRONMENT=development \
+            -e TELEGRAM_POLLING=false \
+            assessoria-api:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8000/health; then
+              echo
+              echo "API respondeu no /health."
+              exit 0
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' api)" != "true" ]; then
+              echo "O container parou antes de responder."
+              break
+            fi
+            sleep 2
+          done
+          echo "A API não respondeu no /health. Logs do container:"
+          docker logs api
+          exit 1
