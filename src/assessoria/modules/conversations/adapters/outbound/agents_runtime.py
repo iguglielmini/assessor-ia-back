@@ -24,6 +24,8 @@ class PublishedAgentsRuntime:
         reason = None
         if answer.handoff is HandoffKind.CUSTOMER_ASKED:
             reason = HandoffReason.CUSTOMER_REQUESTED
+        elif answer.handoff is HandoffKind.RULES:
+            reason = HandoffReason.OTHER
         elif answer.handoff is not None:
             reason = HandoffReason.NO_ANSWER
         return AgentReply(answer.text, answer.label, handoff_reason=reason, handoff_note=answer.handoff_label)

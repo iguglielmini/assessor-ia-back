@@ -1,12 +1,16 @@
 """O grafo do atendimento no LangGraph.
 
-    START → router ─┬─ Send("specialist", …) × N (em paralelo) ─┐
-                    └──────────────────────────────────────────┴→ guard → END
+    START → router ─┬─ Send("specialist", …) × N (em paralelo) → combine ─┐
+                    └────────────────────────────────────────────────────┴→ guard → END
 
-- `router`: confiança de cada especialista ativo (saída estruturada).
-- `specialist`: um nó por intenção escolhida, rodando em paralelo (`Send`). As respostas se juntam
-  na lista `answers` pelo redutor `operator.add`.
-- `guard`: junta as partes (compose) e aplica as regras de transbordo.
+- `router`: confiança de cada especialista ativo (saída estruturada), sabendo o trecho mais próximo
+  da pergunta nas bases de cada um.
+- `specialist`: um nó por intenção escolhida, rodando em paralelo (`Send`). Com um assunto só,
+  responde ao cliente e, com a revisão ligada, revisa a resposta no mesmo nó. Com mais de um, faz
+  só o levantamento nos documentos dele. As respostas se juntam em `answers` (`operator.add`).
+- `combine`: com mais de um especialista, junta os levantamentos numa resposta única e revisa
+  essa resposta (uma revisão só, em vez de uma por especialista).
+- `guard`: monta as partes e aplica as regras de transbordo.
 
 O que cada nó faz está no `Playbook` (camada de aplicação); aqui só fica a ligação.
 """
@@ -29,6 +33,7 @@ class _State(TypedDict, total=False):
     ctx: RunContext
     route: Route
     answers: Annotated[list[Answer], operator.add]
+    combined: Answer | None
     result: RunResult
 
 
@@ -74,21 +79,37 @@ class LangGraphOrchestrator:
             if member is None:  # pragma: no cover - o roteador só escolhe especialistas do time
                 raise LookupError(task["agent_id"])
             answer = await playbook.answer(task["team"], member, task["turn"], task["ctx"], task["route"])
+            if len(task["route"].chosen) == 1:  # com vários, quem revisa é a junta
+                answer = await playbook.review(task["team"], task["turn"], task["ctx"], answer)
             return {"answers": [answer]}
 
-        async def guard(state: _State) -> dict[str, Any]:
-            # A ordem das respostas segue a confiança do roteador, não a ordem em que terminaram.
+        def ordered(state: _State) -> list[Answer]:
+            # A ordem segue a confiança do roteador, não a ordem em que os especialistas terminaram.
             order = {i.agent_id: n for n, i in enumerate(state["route"].intents)}
-            answers = sorted(state.get("answers", []), key=lambda a: order.get(a.member.id, 0))
-            return {"result": decide(state["team"], state["turn"], state["route"], answers)}
+            return sorted(state.get("answers", []), key=lambda a: order.get(a.member.id, 0))
+
+        async def combine(state: _State) -> dict[str, Any]:
+            answers = ordered(state)
+            # Só junta quando há o que juntar: vários especialistas, nenhum falhou e algum achou algo.
+            if len(answers) < 2 or any(a.failed for a in answers) or not any(a.answered for a in answers):
+                return {"combined": None}
+            team, turn, ctx = state["team"], state["turn"], state["ctx"]
+            combined = await playbook.compose(team, turn, ctx, answers)
+            return {"combined": await playbook.review(team, turn, ctx, combined)}
+
+        async def guard(state: _State) -> dict[str, Any]:
+            result = decide(state["team"], state["turn"], state["route"], ordered(state), state.get("combined"))
+            return {"result": result}
 
         graph = StateGraph(_State)
         graph.add_node("router", router)
         # O nó recebe a tarefa do `Send`, não o estado inteiro.
         graph.add_node("specialist", cast(Any, specialist))
+        graph.add_node("combine", combine)
         graph.add_node("guard", guard)
         graph.add_edge(START, "router")
         graph.add_conditional_edges("router", fan_out, ["specialist", "guard"])
-        graph.add_edge("specialist", "guard")
+        graph.add_edge("specialist", "combine")
+        graph.add_edge("combine", "guard")
         graph.add_edge("guard", END)
         return graph.compile()

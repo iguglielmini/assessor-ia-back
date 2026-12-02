@@ -35,7 +35,15 @@ from tests.fakes import (
 Login = Callable[[str], Awaitable[httpx.Response]]
 
 CONFIG = {"router", "specialists", "publishedVersion", "publishedAt", "publishedBy", "pendingChanges"}
-ROUTER = {"guidelines", "fallback", "confidenceThreshold", "maxIntentsPerMessage", "handoffRules", "state"}
+ROUTER = {
+    "guidelines",
+    "fallback",
+    "confidenceThreshold",
+    "maxIntentsPerMessage",
+    "handoffRules",
+    "reviewAnswers",
+    "state",
+}
 RULES = {"noAnswer", "customerAsks", "misunderstandings", "toolFailure"}
 SPECIALIST = {
     "id",
@@ -244,3 +252,20 @@ async def test_assistente_nao_aceita_base_interna_nem_inexistente(client: httpx.
     assert "Interno da equipe" in internal.json()["message"]
     missing = await client.put("/agents/specialists/a_vendas", json={**DRAFT, "name": "Vendas", "baseIds": ["b_x"]})
     assert (missing.status_code, missing.json()["code"]) == (422, "base_not_found")
+
+
+async def test_sugerir_com_ia_no_formato_do_front(
+    client: httpx.AsyncClient, login: Login, container: Container, ai_store: AiStore, clock: FixedClock
+) -> None:
+    for provider in (ProviderId.ANTHROPIC, ProviderId.OPENAI):
+        ai_store.keys[("c_aurora", provider)] = ProviderKey("c_aurora", provider, "sk-x", clock.now())
+    await container.start()
+    await container.knowledge_queue.drain()
+    await login("marina")
+    res = await client.post("/agents/suggest", json={"name": "Trocas", "baseIds": ["b_trocas"]})
+    assert res.status_code == 200
+    assert set(res.json()) == {"intent", "examples"} and res.json()["examples"]
+    empty = await client.post("/agents/suggest", json={"name": "x", "baseIds": []})
+    assert (empty.status_code, empty.json()["code"]) == (422, "no_bases")
+    await login("carlos")
+    assert (await client.post("/agents/suggest", json={"baseIds": ["b_trocas"]})).status_code == 403

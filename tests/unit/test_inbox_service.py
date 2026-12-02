@@ -5,7 +5,14 @@ from __future__ import annotations
 import pytest
 
 from assessoria.container import Container
-from assessoria.modules.conversations.application.inbox import HIDDEN_TEXT, HandoffRequest, InboxFilter
+from assessoria.modules.conversations.application.inbox import (
+    BACK_TO_BOT_FALLBACK,
+    BACK_TO_BOT_TEXT,
+    HIDDEN_TEXT,
+    TAKE_OVER_TEXT,
+    HandoffRequest,
+    InboxFilter,
+)
 from assessoria.modules.conversations.domain.models import HandoffOrigin, HandoffReason, Mode
 from assessoria.modules.identity.application.team import MemberPatch
 from assessoria.modules.identity.domain.models import Actor, Company
@@ -182,8 +189,13 @@ async def test_assume_responde_e_devolve(container: Container, store: MemoryStor
     carlos = actor(store, "u_carlos")
     taken = await container.inbox.take_over(carlos, "c_larissa")
     assert taken.summary.conversation.mode is Mode.HUMAN
-    assert taken.summary.readable and len(taken.messages) == 5
-    assert taken.messages[-1].text == "Carlos Nunes assumiu a conversa"
+    assert taken.summary.readable and len(taken.messages) == 6
+    system, greeting = taken.messages[-2:]
+    assert system.text == "Carlos Nunes assumiu a conversa"
+    # O cliente fica sabendo quem vai atender, pelo primeiro nome, numa mensagem assinada pela pessoa.
+    assert (greeting.author.value, greeting.author_user_id) == ("agent", "u_carlos")
+    assert greeting.text == TAKE_OVER_TEXT.format(name="Carlos")
+    assert sender.sent == [("c_larissa", greeting.text)]
 
     with pytest.raises(Conflict) as err:
         await container.inbox.take_over(carlos, "c_larissa")
@@ -200,6 +212,8 @@ async def test_assume_responde_e_devolve(container: Container, store: MemoryStor
 
     back = await container.inbox.return_to_bot(carlos, "c_larissa")
     assert back.summary.conversation.mode is Mode.BOT and back.summary.assignee is None
+    # O bot volta se apresentando com o nome das Configurações do chat.
+    assert sender.sent[-1] == ("c_larissa", BACK_TO_BOT_TEXT.format(name="Bidu"))
     with pytest.raises(NotFound):  # com o bot, some para o funcionário
         await container.inbox.get(carlos, "c_larissa")
     with pytest.raises(Conflict):
@@ -243,3 +257,27 @@ async def test_desativar_devolve_as_conversas_para_a_fila(container: Container, 
     await container.team.update_member(marina, "u_carlos", MemberPatch(active=True))
     await container.team.update_member(marina, "u_carlos", MemberPatch(active=False))
     assert await container.inbox.release_assignments("c_aurora", "u_carlos", "Carlos Nunes") == 0
+
+
+async def test_transferir_para_alguem_apresenta_quem_vai_atender(
+    container: Container, store: MemoryStore, sender: RecordingSender
+) -> None:
+    request = HandoffRequest(HandoffReason.CUSTOMER_REQUESTED, "me", notify_customer=True)
+    detail = await container.inbox.handoff(actor(store, "u_marina"), "c_joao", request)
+    assert detail.summary.conversation.mode is Mode.HUMAN
+    greeting = TAKE_OVER_TEXT.format(name="Marina")
+    assert [text for _, text in sender.sent] == [
+        "Vou te passar para alguém da nossa equipe, já te respondem por aqui.",
+        greeting,
+    ]
+    assert detail.messages[-1].author_name == "Marina Souza"
+
+
+async def test_devolver_sem_nome_do_assistente_usa_texto_neutro(
+    container: Container, store: MemoryStore, chats: ConversationStore, sender: RecordingSender
+) -> None:
+    chats.chat_settings.clear()
+    carlos = actor(store, "u_carlos")
+    await container.inbox.take_over(carlos, "c_larissa")
+    await container.inbox.return_to_bot(carlos, "c_larissa")
+    assert sender.sent[-1] == ("c_larissa", BACK_TO_BOT_FALLBACK)

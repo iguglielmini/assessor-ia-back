@@ -105,7 +105,7 @@ async def test_salvar_roteador_valida_e_muda_o_estado(env: Env) -> None:
     rules = AURORA_ROUTER.handoff_rules
     for bad in (
         replace(AURORA_ROUTER, guidelines="curta"),
-        replace(AURORA_ROUTER, guidelines="x" * 2001),
+        replace(AURORA_ROUTER, guidelines="x" * 6001),
         replace(AURORA_ROUTER, confidence_threshold=0.2),
         replace(AURORA_ROUTER, max_intents_per_message=4),
         replace(AURORA_ROUTER, handoff_rules=replace(rules, misunderstandings=6)),
@@ -187,16 +187,22 @@ async def test_um_assunto(env: Env) -> None:
     )
     vendas = next(i for i in result.intents if i.agent_id == "a_vendas")
     assert vendas.selected and vendas.confidence >= 0.6
-    assert [ctx.stage for ctx, _ in env.model.calls] == [Stage.ROUTER, Stage.SPECIALISTS]
+    # Recepção, resposta de Vendas e a revisão das regras de conduta (ligada por padrão).
+    assert [ctx.stage for ctx, _ in env.model.calls] == [Stage.ROUTER, Stage.SPECIALISTS, Stage.SPECIALISTS]
     assert env.model.calls[1][0].agent_id == "a_vendas"
-    assert result.steps == 3
+    assert result.steps == 4
 
 
 async def test_varios_assuntos_na_mesma_mensagem_e_limite(env: Env) -> None:
     text = "Quanto custa o tênis? E quero trocar o tamanho do outro"
     result = await env.ask(text)
-    assert {p.agent_id for p in result.parts} == {"a_vendas", "a_trocas"}
-    assert result.steps == 4 and result.outcome is Outcome.ANSWERED
+    # Uma resposta só, assinada pelos dois, com o que cada um levantou.
+    assert [p.agent_name for p in result.parts] == ["Vendas + Trocas e devoluções"]
+    assert result.parts[0].agent_id is None
+    assert "Sobre vendas:" in result.parts[0].text and "Sobre trocas e devoluções:" in result.parts[0].text
+    assert {i.agent_id for i in result.intents if i.selected} == {"a_vendas", "a_trocas"}
+    # Recepção, 2 levantamentos, a junta e uma revisão só (na resposta final), mais o guard.
+    assert result.steps == 6 and result.outcome is Outcome.ANSWERED
 
     await env.router(max_intents_per_message=1)
     assert len((await env.ask(text)).parts) == 1
@@ -301,7 +307,7 @@ async def test_cada_execucao_fica_registrada_sem_texto(env: Env) -> None:
     await env.ask(f"Quanto custa? Meu CPF é {CPF}")
     [run] = env.store.runs
     assert run.is_test and run.version is None and run.outcome is Outcome.ANSWERED
-    assert run.intents[0].agent_id == "a_vendas" and run.steps == 3
+    assert run.intents[0].agent_id == "a_vendas" and run.steps == 4
     assert "custa" not in repr(run) and CPF not in repr(run)
 
 

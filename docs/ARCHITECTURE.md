@@ -110,13 +110,16 @@ container.py      ──►  todos (é o único que conhece as duas pontas)
 | `POST /widget/{widgetKey}/messages`, `GET /widget/{widgetKey}/messages?after=` | **público**: mandar mensagem e buscar as novas (`Authorization: Bearer`) |
 | `GET /agents`, `PUT /agents/router`, `POST /agents/specialists`, `PUT /agents/specialists/{id}`, `POST /agents/publish` | configurar e colocar no ar os agentes |
 | `POST /agents/test` | simulador (rascunho ou publicado) |
+| `POST /agents/suggest` | sugerir intenção e perguntas de exemplo pelos documentos das bases |
 | `GET /ai/config`, `GET /ai/usage?period=7d\|30d\|month` | provedores, modelos, etapas, orçamento; uso e custo |
 | `PUT/DELETE /ai/providers/{openai\|gemini\|anthropic}`, `PUT /ai/stages/{stage}`, `PUT /ai/budget` | chaves, modelo por etapa e orçamento |
 | `GET /knowledge-bases`, `POST /knowledge-bases` | bases de conhecimento |
 | `GET /documents?baseId=`, `POST /documents` (multipart), `POST /documents/text` | documentos: listar, enviar arquivo, escrever |
 | `PATCH /documents/{id}`, `POST /documents/{id}/reprocess` | validade, desativar e reativar, ler de novo |
 | `GET /reports/overview?period=today\|7d\|30d`, `GET /reports/live` | Painel |
-| `GET /channels`, `GET /channels/events` | Canais, **só leitura** por enquanto |
+| `GET /channels`, `GET /channels/events` | estado dos canais e eventos recentes (sem conteúdo) |
+| `POST /channels/telegram/validate`, `POST /channels/telegram`, `POST /channels/{canal}/test`, `DELETE /channels/{canal}` | conectar, testar e desconectar o Telegram |
+| `POST /channels/whatsapp`, `POST /channels/whatsapp/verify` | `409 not_available` até a etapa do Twilio |
 | `GET /health` | verificação de saúde |
 
 Os demais contratos estão descritos no `docs/ARCHITECTURE.md` do front, por tela.
@@ -158,6 +161,7 @@ Quem vê o quê:
 | Devolver ao bot | ✓ | só as que assumiu |
 
 - Responder exige ter assumido (`409 not_assigned`). Assumir exige que a conversa esteja na fila, e transferir exige que esteja com o bot (`409 invalid_state`).
+- **Mensagens ao cliente na troca de responsável.** Quem assume (ou recebe a conversa no transbordo) se apresenta pelo primeiro nome numa mensagem assinada pela pessoa: "Oi! Aqui é Carlos, da equipe de atendimento...". Ao devolver ao bot, vai uma mensagem automática com o nome do assistente das Configurações do chat: "Opa, Bidu de volta por aqui! Vamos lá: no que mais posso te ajudar?" (sem nome configurado, um texto neutro). As duas saem pelo canal da conversa, depois do commit.
 - Desativar alguém na Equipe devolve para a fila as conversas que estavam com a pessoa, com uma mensagem de sistema. O `TeamService` chama a porta `AssignmentReleaser`, que o `InboxService` implementa. Assim `identity` não importa `conversations`.
 - `contactHandle` sai **sempre mascarado** (`+55 83 •••• 4471`, `@jo•••`, `Visitante do site •••a1b2`).
 - Uma mensagem nova nunca fica antes da última da conversa. O horário é ajustado em microssegundos, para a ordem não depender do relógio de cada réplica.
@@ -180,16 +184,19 @@ bot é descartada. O rótulo da mensagem diz quem respondeu e em que versão (`V
 Contratos: `src/features/agents/types.ts` e `src/lib/api/mock/agents.ts` do front.
 
 ```
-START → router ─┬─ Send("specialist") × N, em paralelo ─┐
-                └───────────────────────────────────────┴→ guard → END
+START → router ─┬─ Send("specialist") × N, em paralelo → combine ─┐
+                └───────────────────────────────────────────────────┴→ guard → END
 ```
 
 O grafo fica em `adapters/outbound/langgraph_runtime.py`; o que cada nó faz (prompts, leitura da
 saída estruturada, regras de transbordo) fica no `Playbook`, na camada de aplicação, sem framework.
 
 - **Rascunho e publicação.** Recepção e assistentes são editados como rascunho. Colocar no ar grava uma **foto imutável** do conjunto (`agent_publications`, versão 1, 2, 3…). O atendimento usa só a última versão publicada, então o roteador nunca aponta para um assistente fora do ar. O estado de cada item (`new`, `changed`, `published`) vem da comparação entre o rascunho e essa foto.
-- **Roteador** (etapa `router`, esforço baixo): recebe nome, intenção e exemplos de cada assistente **ativo** e devolve, por saída estruturada, `[{agentId, confidence}]` e `customerWantsHuman`. Escolhe até `maxIntentsPerMessage` assistentes acima de `confidenceThreshold`.
-- **Especialistas** (etapa `specialists`, esforço médio), em paralelo: respondem só com as diretrizes e as próprias instruções e devolvem `{answer, answered, needsHuman}`. **Ainda não consultam documentos** (a base de conhecimento é a fatia 3): sem a informação, dizem que vão confirmar com a equipe.
+- **Dicas pelo conteúdo** (decisão 0011): antes do roteador, `KnowledgeSearch.peek` busca a mensagem nas bases de cada assistente ativo (um embedding só) e passa ao roteador o trecho mais próximo de cada um. Se a busca falhar, o roteador segue sem dicas.
+- **Roteador** (etapa `router`, esforço baixo): recebe nome, intenção, exemplos e a dica das bases de cada assistente **ativo** e devolve, por saída estruturada, `[{agentId, confidence}]` e `customerWantsHuman`. Escolhe até `maxIntentsPerMessage` assistentes acima de `confidenceThreshold`.
+- **Especialistas** (etapa `specialists`, esforço médio), em paralelo: respondem com as **regras de conduta** (`guidelines`, inteiras em todo prompt), as próprias instruções ("como agir com o cliente") e os trechos das suas bases, e devolvem `{answer, answered, needsHuman}`.
+- **Vários assuntos: uma resposta só** (`combine`). Com mais de um especialista escolhido, cada um só faz o levantamento do que os documentos dele dizem (sem falar com o cliente) e um passo da etapa `specialists` junta tudo numa resposta única: se o cliente pediu uma comparação, compara. A parte sai assinada "A + B" (`agentId: null`), com as fontes de todos sem repetir. A revisão roda uma vez, na resposta final. Se a junta falhar, cada especialista aparece separado e a execução registra `compose_unavailable`. Se nenhum achou nada, sai uma mensagem só (e o transbordo `no_answer`, se ligado). O agente pode levar até cerca de 30 s.
+- **Revisão** (`reviewAnswers`, ligada por padrão): depois de cada assistente, outra chamada da etapa `specialists` confere a resposta contra as regras de conduta e devolve `ok`, `rewrite` (resposta corrigida) ou `handoff`. Falha na revisão deixa passar a resposta original (passo `review_unavailable`).
 - **Regras de transbordo** (`guard`), na ordem:
 
 | Situação | Resultado | Motivo na tela | Motivo na conversa |
@@ -202,11 +209,15 @@ saída estruturada, regras de transbordo) fica no `Playbook`, na camada de aplic
 | Nenhuma intenção | pergunta o assunto ("Não entendi bem. …") | | |
 | As instruções mandam transferir (`needsHuman`) e o assistente pode transferir | transfere | {Nome} pediu ajuda da equipe | `no_answer` |
 | O assistente não soube, `noAnswer` ligado e ele pode transferir | transfere | {Nome} não achou base para responder | `no_answer` |
+| A revisão barrou a resposta (`HandoffKind.RULES`), mesmo que o assistente não possa transferir | transfere | Regras de conduta: {motivo} | `other` |
 
 - **"Frete para João Pessoa"** não é pedido de pessoa: quem decide é a intenção que o roteador devolve, nunca uma palavra solta.
 - **Cada execução** vira uma linha em `agent_runs` (versão, se foi teste, resultado, motivo, intenções com a confiança, passos, latência, erro), **sem texto**. É a base do Painel na fatia 5.
 - **Simulador** (`POST /agents/test`, `agents:test`): roda o mesmo grafo no rascunho ou no publicado e responde na hora. O front menciona `run_id` + consulta, mas o contrato atual já é síncrono. A conversa de teste também é redigida antes do modelo.
+- **Conversa social:** o roteador também devolve `social` (`greeting`, `thanks`, `goodbye` ou `none`). Mensagem só social é respondida pela própria Recepção, sem chamar assistente (`outcome: greeted`). No primeiro contato ela diz em que pode ajudar (os nomes dos assistentes ativos); no simulador, abre antes com a apresentação do aviso de privacidade (`AssistantIntro`, lida das Configurações do chat), porque no atendimento de verdade esse aviso já sai antes, pelo módulo de conversas. "Oi, quanto custa?" não é social: vai para os assistentes.
+- **Formatação das respostas:** os assistentes escrevem com parágrafos curtos, listas (`- `, `1. `) e `**negrito**`; a revisão mantém a formatação. O front mostra isso com `RichText` (sem HTML). Para o WhatsApp, a fatia 4 converte `**x**` em `*x*`.
 - **Nada publicado:** no atendimento, a conversa vai para a fila ("Nenhum agente no ar").
+- **Sugerir com IA** (`POST /agents/suggest`, `agents:manage`): lê o começo dos documentos válidos das bases (`ChunkRepository.sample`) e devolve `{intent, examples}` (até 6). Erros: `422 no_bases`, `422 no_documents`, `503 suggestion_unavailable`.
 
 Onde a API difere do mock (sempre mais restritiva):
 
@@ -289,11 +300,41 @@ contados no fuso da empresa, e cada indicador vem com o período anterior de mes
 | Perguntas sem resposta | a última mensagem do cliente antes de cada transbordo automático por falta de resposta, **redigida** e agrupada pelo texto. **Só para administrador e gerente**; para o funcionário, a lista vem vazia (ele não lê a fila) |
 | Canais | conversas por canal; os erros ficam em 0 até a fatia de canais |
 
-## Canais (só leitura)
+## Canais (fatia 4: Telegram)
 
-`GET /channels` mostra Telegram e WhatsApp desconectados (com o número do Sandbox e a URL do webhook,
-`PUBLIC_API_URL` + `/webhooks/twilio/whatsapp`) e o chat interno ativo. `GET /channels/events`
-volta vazio. Só o administrador (`channels:manage`). Conectar é a próxima fatia.
+Só o administrador (`channels:manage`). Contratos: `src/features/channels/types.ts` do front.
+
+```
+TelegramPolling (asyncio, dentro da API)
+  └─ por empresa conectada: TelegramPoller.poll → getUpdates (espera até 25 s)
+       └─ por mensagem: ConversationsInbox → CustomerChatService.receive_from_channel
+            (o mesmo fluxo do chat do site: aviso de privacidade, agentes, transbordo)
+       └─ respostas do bot → sendMessage (HTML do Telegram)
+InboxService.send_message (equipe) → ChannelSender → sendMessage
+```
+
+- **Leitura por `getUpdates`, não webhook** (decisão 0012): funciona sem endereço público. Conectar apaga
+  qualquer webhook do bot. `update_offset` avança a cada leitura, então nada é lido duas vezes.
+  Clientes diferentes são atendidos em paralelo; as mensagens do mesmo cliente, em ordem.
+- **Conectar** (`POST /channels/telegram`): confere o token (`getMe`), guarda cifrado e começa a ler em até
+  5 s. Reconectar o mesmo bot (token novo do BotFather) continua de onde parou. A tela só vê
+  `••••••` + os 4 últimos caracteres. `webhookRegistered` (nome do contrato) quer dizer "recebendo".
+- **Token recusado** na leitura (trocado no BotFather): a conexão fica `error`, com a mensagem para
+  conectar de novo, e a leitura para. Rede fora: espera de 1 a 60 s e tenta de novo.
+- **Contato**: o chat id do Telegram é o `handle` do contato, cifrado e com índice cego, como os
+  telefones. Só conversa direta com o bot; grupos ficam de fora. Mensagem sem texto recebe um pedido
+  de texto.
+- **Teste** (`POST /channels/telegram/test`): vai para o último chat que falou com o bot (guardado
+  cifrado). Sem ninguém ainda: `409 no_chat`.
+- **Resposta da equipe**: `ChannelSender` implementa o `MessageSender` de conversas e manda pelo bot.
+  Falha ou bot desconectado vira evento `send_failed`.
+- **Formatação**: `**negrito**` vira `<b>`, listas com `- ` viram `•`, o resto é escapado. Respostas
+  acima de 4096 caracteres são quebradas por parágrafo. Se o Telegram recusar a formatação, vai texto
+  puro.
+- **Eventos** (`channel_events`): só tipo, resumo genérico e resultado ("Respondida em 3,2 s"). Nunca o
+  conteúdo nem o nome do cliente. O token vai na URL da API do Telegram, então o log do httpx fica em
+  WARNING e os erros de rede são trocados por erros sem a URL.
+- **WhatsApp**: as rotas respondem `409 not_available` até a etapa do Twilio.
 
 ## Configurações
 
@@ -373,14 +414,15 @@ A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 - O limite de requisições fica na memória do processo. Troque por Redis antes de rodar mais de uma réplica.
 - Tela no front para a empresa copiar o código do widget e cadastrar os sites permitidos, o nome do assistente e o link da política. Hoje isso só vem do seed (`wk_aurora_demo`, `http://localhost:3000`).
 - O script do widget (o que a empresa cola no site) ainda não existe. A API dele está pronta.
-- Envio por Telegram e WhatsApp: a resposta da equipe fica gravada e o envio é registrado como pendente, até a fatia de canais.
+- Envio pelo WhatsApp: a resposta da equipe fica gravada e o envio é registrado como pendente, até a etapa do Twilio.
 - Decisões jurídicas da LGPD: texto do aviso de privacidade, prazo de retenção (sugestão de 180 dias), exportar e anonimizar os dados de um cliente, rotação das chaves. Nada disso foi decidido no código.
 - **Preços e ids dos modelos** (`catalog.py`) foram conferidos nas páginas dos provedores em 2026-12-01. Confira de novo antes de produção.
 - O widget responde na mesma requisição, depois do agente (alguns segundos com modelo de verdade). Se ficar lento, a resposta pode ir para uma fila; o widget já busca as mensagens novas sozinho.
 - Chaves de provedor por empresa. Se a plataforma ganhar um administrador global, as chaves podem passar a ser da plataforma, como diz o comentário no front.
 - **Processamento de documentos dentro da API.** Basta com uma réplica; com mais de uma, troque o `InProcessQueue` por um worker com fila (por exemplo, arq com Redis) implementando a mesma porta `ProcessingQueue`.
 - Documentos grandes: o arquivo fica no banco (até 20 MB, cifrado). Se o volume crescer, um `FileVault` em S3/GCS com cifra do lado do servidor substitui sem mexer nas regras.
-- Canais só em leitura: conectar Telegram e WhatsApp (Twilio) é a próxima fatia.
+- WhatsApp pelo Twilio (webhook com assinatura, exige túnel em desenvolvimento) e limite de tentativas no login: o resto da fatia 4.
+- Telegram com mais de uma instância da API: o `getUpdates` aceita um leitor por bot; para escalar, trocar para webhook (decisão 0012).
 - Chave revogada depois de salva: a chamada falha e cai no reserva, mas a tela não mostra `status: error`. Falta marcar o provedor quando a chamada responder `auth_failed`.
 - Não há rota para encerrar conversa (modo `closed`).
 - Mensagens de validação do Pydantic (`details`) ainda em inglês; o `message` principal já é em português.

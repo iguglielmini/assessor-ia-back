@@ -46,8 +46,11 @@ reescreve para esta API sem o prefixo, então não há CORS.
 - Pronto (fatia 1): `modules/conversations` (caixa da equipe, transbordo, chat do site via `/widget`) e a base de privacidade em `shared/` (redator, cifra, índice cego, auditoria, filtro de logs), migração `0002_conversas_e_privacidade`.
 - Pronto (fatia 2): `modules/agents` (Recepção e Assistentes, rascunho e publicação, simulador, grafo no LangGraph) e `modules/ai` (OpenAI, Gemini e Anthropic atrás de `LLMProvider`, `ModelGateway` com reserva e orçamento, registro em `llm_usage`, tela de uso e custo, cotação do dólar do dia pela PTAX do Banco Central), migrações `0003_agentes_e_ia` e `0004_cotacao_do_dolar`. As conversas do widget já são respondidas pelos agentes publicados.
 - Pronto (fatia 3): `modules/knowledge` (bases, documentos com versão e validade, leitura de PDF, imagem e TXT, trechos com pgvector, busca para os assistentes com fontes citadas) e `modules/reports` (Painel); `modules/channels` só com a leitura do estado. Migração `0005_conhecimento_e_painel`.
+- Pronto (fatia 4, parte 1): `modules/channels` com o Telegram de verdade (token cifrado, leitura por
+  `getUpdates` em segundo plano, respostas do bot e da equipe saindo pelo Telegram, eventos sem conteúdo).
+  Migração `0006_canais_telegram`.
 - Próximos (fatias verticais, cada uma termina com o front ligado sem mock):
-  4. `channels` de verdade: WhatsApp pelo Twilio Sandbox, depois Telegram; limite de tentativas no login
+  4. resto de `channels`: WhatsApp pelo Twilio Sandbox (webhook); limite de tentativas no login
   5. `privacy`: exportar e anonimizar os dados de um cliente, retenção (decisões jurídicas pendentes)
 - A camada de privacidade (LGPD, abaixo) nasce na fatia 1 e acompanha todas as outras.
 

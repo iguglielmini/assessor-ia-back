@@ -161,3 +161,18 @@ async def test_busca_por_similaridade_so_no_que_vale(db: tuple[AsyncEngine, asyn
         )
     assert found[0].title == "Frete grátis Nordeste" and found[0].base_name == "Promoções"
     assert found[0].text.startswith("Frete grátis") and 0 < found[0].score <= 1
+
+
+async def test_amostra_do_comeco_dos_documentos(db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]]) -> None:
+    _, factory = db
+    await _index_all(factory)
+    async with SqlKnowledgeUnitOfWork(factory, CIPHER) as uow:
+        sample = await uow.chunks.sample("c_aurora", EVERY_BASE, NOW, 10)
+        assert {p.document_id for p in sample} == {
+            "d_precos",
+            "d_frete",
+            "d_trocas",
+        }  # nunca interna, vencida ou agendada
+        assert all(p.text and p.title for p in sample)
+        assert await uow.chunks.sample("c_aurora", [], NOW, 10) == []
+        assert len(await uow.chunks.sample("c_aurora", EVERY_BASE, NOW, 1)) == 1

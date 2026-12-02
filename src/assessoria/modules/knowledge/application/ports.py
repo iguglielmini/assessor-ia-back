@@ -75,6 +75,10 @@ class ChunkRepository(Protocol):
         """
         ...
 
+    async def sample(self, company_id: str, base_ids: Sequence[str], now: datetime, limit: int) -> Sequence[Passage]:
+        """O começo dos documentos que valem agora nessas bases (mesmos filtros da busca, sem o vetor)."""
+        ...
+
 
 class KnowledgeUnitOfWork(Protocol):
     @property

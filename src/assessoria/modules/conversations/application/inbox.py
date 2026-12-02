@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 
 from assessoria.modules.identity.domain.models import Actor
@@ -48,6 +48,12 @@ from .ports import (
 AUDIT_WINDOW = timedelta(minutes=30)
 HIDDEN_TEXT = "Assuma a conversa para ver as mensagens."
 NOTIFY_CUSTOMER_TEXT = "Vou te passar para alguém da nossa equipe, já te respondem por aqui."
+#: Vai ao cliente, assinada pela pessoa, quando alguém da equipe assume a conversa.
+TAKE_OVER_TEXT = "Oi! Aqui é {name}, da equipe de atendimento. A partir de agora eu sigo com você por aqui."
+#: Vai ao cliente quando a conversa volta para o bot, com o nome do assistente das Configurações.
+BACK_TO_BOT_TEXT = "Opa, {name} de volta por aqui! Vamos lá: no que mais posso te ajudar?"
+BACK_TO_BOT_FALLBACK = "Opa, voltei por aqui! Vamos lá: no que mais posso te ajudar?"
+AUTOMATIC_LABEL = "Mensagem automática"
 
 
 class InboxFilter(StrEnum):
@@ -177,16 +183,20 @@ class InboxService:
             label = HANDOFF_REASON_LABELS[request.reason].lower()
             text = f"Transferida por {actor.user.name} · {label}" + (f" · “{note}”" if note else "")
             conversation = await self._post(uow, conversation, new_message(conversation, Author.SYSTEM, text, at))
-            outgoing: Message | None = None
+            outgoing: list[Message] = []
             if request.notify_customer:
-                outgoing = new_message(
-                    conversation, Author.BOT, NOTIFY_CUSTOMER_TEXT, stamp.next(), agent_label="Mensagem automática"
+                outgoing.append(
+                    new_message(
+                        conversation, Author.BOT, NOTIFY_CUSTOMER_TEXT, stamp.next(), agent_label=AUTOMATIC_LABEL
+                    )
                 )
-                conversation = await self._post(uow, conversation, outgoing)
+            if assignee:
+                outgoing.append(_take_over_message(conversation, assignee, stamp.next()))
+            for message in outgoing:
+                conversation = await self._post(uow, conversation, message)
             await uow.commit()
             detail = await self._detail(uow, actor, conversation)
-        if outgoing:
-            await self._sender.send(conversation, detail.summary.contact, outgoing)
+        await self._deliver(detail, outgoing)
         return detail
 
     async def take_over(self, actor: Actor, conversation_id: str) -> ConversationDetailView:
@@ -196,12 +206,17 @@ class InboxService:
             if conversation.mode is not Mode.QUEUE:
                 raise Conflict("Esta conversa não está na fila.", code="invalid_state")
             conversation = conversation.with_changes(mode=Mode.HUMAN, assignee_id=actor.user.id)
-            now = self._clock.now()
+            stamp = Stamper(self._clock)
+            now = stamp.next()
             await uow.handoffs.mark_taken(conversation.id, now)
             text = f"{actor.user.name} assumiu a conversa"
             conversation = await self._post(uow, conversation, new_message(conversation, Author.SYSTEM, text, now))
+            greeting = _take_over_message(conversation, PersonRef(actor.user.id, actor.user.name), stamp.next())
+            conversation = await self._post(uow, conversation, greeting)
             await uow.commit()
-            return await self._detail(uow, actor, conversation)
+            detail = await self._detail(uow, actor, conversation)
+        await self._deliver(detail, [greeting])
+        return detail
 
     async def return_to_bot(self, actor: Actor, conversation_id: str) -> ConversationDetailView:
         _require(actor, Permission.CONVERSATIONS_HANDLE)
@@ -212,10 +227,18 @@ class InboxService:
             if Permission.CONVERSATIONS_ASSIGN not in actor.permissions and conversation.assignee_id != actor.user.id:
                 raise Forbidden("Só quem assumiu a conversa pode devolvê-la ao bot.")
             conversation = conversation.with_changes(mode=Mode.BOT, assignee_id=None)
-            message = new_message(conversation, Author.SYSTEM, "Conversa devolvida ao bot", self._clock.now())
+            stamp = Stamper(self._clock)
+            message = new_message(conversation, Author.SYSTEM, "Conversa devolvida ao bot", stamp.next())
             conversation = await self._post(uow, conversation, message)
+            settings = await uow.chat_settings.get(conversation.company_id)
+            name = settings.assistant_name.strip() if settings else ""
+            text = BACK_TO_BOT_TEXT.format(name=name) if name else BACK_TO_BOT_FALLBACK
+            welcome = new_message(conversation, Author.BOT, text, stamp.next(), agent_label=AUTOMATIC_LABEL)
+            conversation = await self._post(uow, conversation, welcome)
             await uow.commit()
-            return await self._detail(uow, actor, conversation)
+            detail = await self._detail(uow, actor, conversation)
+        await self._deliver(detail, [welcome])
+        return detail
 
     async def send_message(self, actor: Actor, conversation_id: str, text: str) -> ConversationDetailView:
         _require(actor, Permission.CONVERSATIONS_HANDLE)
@@ -258,6 +281,11 @@ class InboxService:
             return released
 
     # ---------- apoio ----------
+
+    async def _deliver(self, detail: ConversationDetailView, messages: Sequence[Message]) -> None:
+        """Envia ao cliente, pelo canal, o que foi gravado para ele (sempre depois do commit)."""
+        for message in messages:
+            await self._sender.send(detail.summary.conversation, detail.summary.contact, message)
 
     async def _resolve_assignee(self, actor: Actor, assign_to: str) -> PersonRef | None:
         if assign_to == "queue":
@@ -328,6 +356,19 @@ class InboxService:
                 at=now,
             )
         )
+
+
+def _take_over_message(conversation: Conversation, person: PersonRef, at: datetime) -> Message:
+    """Apresenta ao cliente quem vai atender, só pelo primeiro nome."""
+    first_name = person.name.split()[0] if person.name.strip() else "alguém da equipe"
+    return new_message(
+        conversation,
+        Author.AGENT,
+        TAKE_OVER_TEXT.format(name=first_name),
+        at,
+        author_user_id=person.id,
+        author_name=person.name,
+    )
 
 
 def _require(actor: Actor, permission: Permission) -> None:

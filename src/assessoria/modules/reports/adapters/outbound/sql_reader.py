@@ -87,7 +87,8 @@ class SqlReportsReader:
                     conversation_id=r.conversation_id,
                     created_at=r.created_at,
                     latency_ms=r.latency_ms,
-                    answered=r.outcome == "answered",
+                    # Cumprimento respondido pela Recepção também é atendimento resolvido pelo robô.
+                    answered=r.outcome in ("answered", "greeted"),
                     failed=r.error is not None,
                     agents=tuple(i["agentId"] for i in r.intents if i.get("selected")),
                     cited_documents=tuple(r.cited_documents or ()),

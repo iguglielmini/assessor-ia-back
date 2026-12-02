@@ -6,7 +6,16 @@ from fastapi import APIRouter
 
 from assessoria.modules.identity.adapters.inbound.http.dependencies import ActorDep, ContainerDep
 
-from .schemas import AgentsConfigOut, RouterConfigIn, SimulatorIn, SpecialistDraftIn, SpecialistOut, TestReplyOut
+from .schemas import (
+    AgentsConfigOut,
+    RouterConfigIn,
+    SimulatorIn,
+    SpecialistDraftIn,
+    SpecialistOut,
+    SuggestIn,
+    SuggestOut,
+    TestReplyOut,
+)
 
 router = APIRouter(prefix="/agents", tags=["agents"])
 
@@ -41,3 +50,10 @@ async def publish(actor: ActorDep, container: ContainerDep) -> AgentsConfigOut:
 @router.post("/test")
 async def test(body: SimulatorIn, actor: ActorDep, container: ContainerDep) -> TestReplyOut:
     return TestReplyOut.of(await container.agents.test(actor, body.version, body.lines(), body.text))
+
+
+@router.post("/suggest")
+async def suggest(body: SuggestIn, actor: ActorDep, container: ContainerDep) -> SuggestOut:
+    """A IA sugere os assuntos e as perguntas de exemplo a partir dos documentos das bases."""
+    suggestion = await container.agent_suggestions.suggest(actor, body.name, body.base_ids)
+    return SuggestOut(intent=suggestion.intent, examples=list(suggestion.examples))

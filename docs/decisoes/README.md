@@ -19,6 +19,8 @@ explica a mudança. Assim dá para entender o histórico.
 | [0008](0008-chaves-de-ia-por-empresa.md) | Chaves dos provedores de IA por empresa | Aceita |
 | [0009](0009-custo-em-reais-pela-ptax-do-dia.md) | Custo em reais pela PTAX de venda do dia | Aceita |
 | [0010](0010-modelos-padrao-e-catalogo.md) | Catálogo de modelos versionado e modelos padrão das etapas | Aceita |
+| [0011](0011-roteamento-pelo-conteudo-e-regras-de-conduta.md) | Recepção olha o conteúdo das bases; regras de conduta com revisão | Aceita |
+| [0012](0012-telegram-por-leitura-continua.md) | Telegram lido por `getUpdates` dentro da API, não por webhook | Aceita |
 
 ## Modelo para uma decisão nova
 

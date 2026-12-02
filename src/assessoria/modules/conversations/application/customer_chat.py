@@ -1,7 +1,6 @@
-"""Casos de uso do lado do cliente: o chat que a empresa coloca no próprio site (widget).
+"""Casos de uso do lado do cliente: o chat do site (widget), o Telegram e, depois, o WhatsApp.
 
-O mesmo `receive` vai atender o Telegram e o WhatsApp na fatia de canais: muda só quem entrega
-a mensagem, não a regra.
+O mesmo `receive` atende todos os canais: muda só quem entrega a mensagem, não a regra.
 
 Privacidade:
 - o visitante é identificado por um id aleatório, cifrado e com índice cego como os telefones;
@@ -47,6 +46,7 @@ from .ports import (
 #: Quantas mensagens anteriores o agente recebe de contexto.
 HISTORY_SIZE = 20
 DEFAULT_VISITOR_NAME = "Visitante do site"
+DEFAULT_CHANNEL_NAMES = {Channel.TELEGRAM: "Cliente do Telegram", Channel.WHATSAPP: "Cliente do WhatsApp"}
 PRIVACY_NOTICE_LABEL = "Aviso de privacidade"
 
 
@@ -122,6 +122,29 @@ class CustomerChatService:
                 return []
             thread = [m for m in await uow.messages.thread(conversation.id) if m.author is not Author.SYSTEM]
             return _after(thread, after)
+
+    async def receive_from_channel(
+        self, company_id: str, channel: Channel, handle: str, name: str, text: str
+    ) -> list[Message]:
+        """Mensagem que chegou pelo Telegram ou pelo WhatsApp. O contato é achado pelo índice cego do
+        identificador no canal (chat id, telefone) e criado na primeira mensagem."""
+        async with self._uow() as uow:
+            settings = await uow.chat_settings.get(company_id)
+            if settings is None:
+                raise NotFound("O atendimento desta empresa não está configurado.", code="chat_settings_missing")
+            contact = await uow.contacts.find(company_id, channel, handle)
+            if contact is None:
+                contact = Contact(
+                    id=new_id("ct"),
+                    company_id=company_id,
+                    channel=channel,
+                    handle=handle,
+                    name=name.strip()[:80] or DEFAULT_CHANNEL_NAMES.get(channel, "Cliente"),
+                    created_at=self._clock.now(),
+                )
+                await uow.contacts.add(contact)
+                await uow.commit()
+        return await self.receive(settings, contact, text)
 
     async def receive(self, settings: ChatSettings, contact: Contact, text: str) -> list[Message]:
         """Regra comum a todos os canais: grava a mensagem do cliente e, se a conversa está com o bot, responde.

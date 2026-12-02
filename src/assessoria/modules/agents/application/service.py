@@ -39,6 +39,7 @@ from .playbook import RECEPTION
 from .ports import (
     AgentsUnitOfWork,
     AgentsUnitOfWorkFactory,
+    AssistantIntro,
     KnowledgeDirectory,
     Orchestrator,
     RunContext,
@@ -104,8 +105,10 @@ class AgentsService:
         redactor: PiiRedactor,
         clock: Clock,
         directory: KnowledgeDirectory | None = None,
+        intro: AssistantIntro | None = None,
     ) -> None:
         self._directory = directory
+        self._intro = intro
         self._uow = uow
         self._orchestrator = orchestrator
         self._redactor = redactor
@@ -210,6 +213,9 @@ class AgentsService:
                     tuple(TeamMember(s.id, s.draft) for s in await uow.specialists.list(company_id) if s.draft.active),
                     None,
                 )
+        # O simulador não manda o aviso de privacidade: a Recepção se apresenta com ele, como no chat.
+        if self._intro is not None:
+            team = replace(team, introduction=await self._intro.introduction(company_id))
         result, latency = await self._run(team, list(history), text, company_id, None, is_test=True)
         return TestReply(result, latency)
 

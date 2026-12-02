@@ -16,6 +16,7 @@ from assessoria.shared.domain.errors import InvalidInput
 MAX_EXAMPLES = 20
 MAX_EXAMPLE_LENGTH = 200
 MAX_BASES = 20
+MAX_GUIDELINES = 6000
 
 
 class Fallback(StrEnum):
@@ -45,18 +46,21 @@ class HandoffRules:
 
 @dataclass(frozen=True, slots=True)
 class RouterConfig:
+    #: Regras de conduta: valem para todos os assistentes e vão inteiras em cada resposta.
     guidelines: str
     fallback: Fallback
     confidence_threshold: float
     max_intents_per_message: int
     handoff_rules: HandoffRules
+    #: Antes de enviar, um passo confere cada resposta contra as regras de conduta.
+    review_answers: bool = True
 
     def validated(self) -> RouterConfig:
         guidelines = self.guidelines.strip()
         if len(guidelines) < 10:
-            raise InvalidInput("Escreva o tom de voz e as regras gerais.", code="invalid_router")
-        if len(guidelines) > 2000:
-            raise InvalidInput("Use até 2.000 caracteres.", code="invalid_router")
+            raise InvalidInput("Escreva as regras de conduta do atendimento.", code="invalid_router")
+        if len(guidelines) > MAX_GUIDELINES:
+            raise InvalidInput("Use até 6.000 caracteres nas regras de conduta.", code="invalid_router")
         if not 0.3 <= self.confidence_threshold <= 0.95:
             raise InvalidInput("A certeza mínima vai de 0,3 a 0,95.", code="invalid_router")
         if not 1 <= self.max_intents_per_message <= 3:
@@ -153,6 +157,8 @@ class Outcome(StrEnum):
     ANSWERED = "answered"
     ASKED = "asked"
     HANDOFF = "handoff"
+    #: Só cumprimento, agradecimento ou despedida: a própria Recepção respondeu.
+    GREETED = "greeted"
 
 
 class HandoffKind(StrEnum):
@@ -165,6 +171,8 @@ class HandoffKind(StrEnum):
     #: As instruções do especialista mandam transferir este caso.
     SPECIALIST_ASKED = "specialist_asked"
     TOOL_FAILURE = "tool_failure"
+    #: A revisão achou que a resposta fere as regras de conduta e não dava para corrigir.
+    RULES = "rules"
 
 
 @dataclass(frozen=True, slots=True)

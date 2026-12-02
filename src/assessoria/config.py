@@ -43,6 +43,8 @@ class Settings(BaseSettings):
 
     #: Tempo máximo de cada chamada de modelo antes de tentar o modelo reserva.
     llm_timeout_seconds: float = 25.0
+    #: Lê as mensagens do Telegram em segundo plano (`getUpdates`). Desligado nos testes.
+    telegram_polling: bool = True
 
     @model_validator(mode="after")
     def _production_needs_keys(self) -> Settings:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from assessoria.modules.agents.application.ports import BaseInfo, Reference
 from assessoria.modules.knowledge.application.ports import KnowledgeUnitOfWorkFactory
@@ -26,6 +26,26 @@ class DocumentSearch:
         passages = await self._retriever.search(
             company_id, base_ids, question, conversation_id=conversation_id, run_id=run_id, agent_id=agent_id
         )
+        return [Reference(p.document_id, p.title, p.base_name, p.text) for p in passages]
+
+    async def peek(
+        self,
+        company_id: str,
+        groups: Mapping[str, Sequence[str]],
+        question: str,
+        *,
+        run_id: str,
+        conversation_id: str | None,
+    ) -> dict[str, Reference]:
+        found = await self._retriever.search_groups(
+            company_id, groups, question, limit=1, conversation_id=conversation_id, run_id=run_id
+        )
+        return {
+            agent: Reference(p[0].document_id, p[0].title, p[0].base_name, p[0].text) for agent, p in found.items() if p
+        }
+
+    async def sample(self, company_id: str, base_ids: Sequence[str], limit: int) -> list[Reference]:
+        passages = await self._retriever.sample(company_id, base_ids, limit)
         return [Reference(p.document_id, p.title, p.base_name, p.text) for p in passages]
 
 

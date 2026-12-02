@@ -2,6 +2,7 @@
 
 from .modules.agents.adapters.outbound.persistence import tables as _agents  # noqa: F401
 from .modules.ai.adapters.outbound.persistence import tables as _ai  # noqa: F401
+from .modules.channels.adapters.outbound.persistence import tables as _channels  # noqa: F401
 from .modules.conversations.adapters.outbound.persistence import tables as _conversations  # noqa: F401
 from .modules.identity.adapters.outbound.persistence import tables as _identity  # noqa: F401
 from .modules.knowledge.adapters.outbound.persistence import tables as _knowledge  # noqa: F401

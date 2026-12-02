@@ -38,6 +38,7 @@ def router_to_json(c: RouterConfig) -> dict[str, Any]:
             "misunderstandings": r.misunderstandings,
             "toolFailure": r.tool_failure,
         },
+        "reviewAnswers": c.review_answers,
     }
 
 
@@ -51,6 +52,8 @@ def router_from_json(d: dict[str, Any]) -> RouterConfig:
         handoff_rules=HandoffRules(
             bool(r["noAnswer"]), bool(r["customerAsks"]), int(r["misunderstandings"]), bool(r["toolFailure"])
         ),
+        # Rascunhos e versões de antes da revisão: ligada, como o padrão.
+        review_answers=bool(d.get("reviewAnswers", True)),
     )
 
 

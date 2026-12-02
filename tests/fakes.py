@@ -24,6 +24,13 @@ from assessoria.modules.ai.application.ports import (
     RateUnavailable,
 )
 from assessoria.modules.ai.domain.models import Budget, ExchangeRate, LlmUsage, ProviderId, ProviderKey, StageConfig
+from assessoria.modules.channels.application.ports import (
+    TelegramBot,
+    TelegramRejected,
+    TelegramUnavailable,
+    TelegramUpdate,
+)
+from assessoria.modules.channels.domain.models import ChannelEvent, TelegramConnection
 from assessoria.modules.conversations.application.ports import AgentInput, AgentReply, InboxQuery
 from assessoria.modules.conversations.domain.models import (
     Channel,
@@ -729,6 +736,54 @@ def _plain(text: str) -> str:
 OCR_TEXT = "Vitrine Aurora: Sandália Brisa por R$ 189,90 e Bota Serra por R$ 459,90."
 
 
+# "- id: a_1 ... trecho mais próximo nas bases dele (Título): «texto»"
+_HINT = re.compile(r"- id: (\S+)\n(?:  .+\n){3}  trecho mais próximo nas bases dele \([^)]*\): «([^»]*)»")
+
+
+def _review(request: LlmRequest) -> LlmResult:
+    """Revisão falsa: "desconto" fere a regra que proíbe prometer desconto; "!!!" é reescrito."""
+    answer = request.messages[-1].text.split("\n", 1)[-1]
+    rules = _plain(request.system)
+    if "nunca prometa desconto" in rules and "desconto" in _plain(answer):
+        data: dict[str, object] = {"verdict": "handoff", "answer": "", "reason": "prometeria um desconto"}
+    elif "!!!" in answer:
+        data = {"verdict": "rewrite", "answer": answer.replace("!!!", "."), "reason": "tom exagerado"}
+    else:
+        data = {"verdict": "ok", "answer": answer, "reason": ""}
+    return LlmResult(json.dumps(data, ensure_ascii=False), input_tokens=300, output_tokens=20, data=data)
+
+
+def _suggest(request: LlmRequest) -> LlmResult:
+    """Sugestão falsa: usa os títulos dos trechos que vieram no pedido."""
+    titles = re.findall(r"^\[([^(\]]+?) \(", request.system, flags=re.MULTILINE)
+    data = {
+        "intent": f"Dúvidas sobre {', '.join(titles).lower()} da empresa.",
+        "examples": [f"Como funciona {t.lower()}?" for t in titles] + ["Vocês podem me explicar melhor?"],
+    }
+    return LlmResult(json.dumps(data, ensure_ascii=False), input_tokens=900, output_tokens=60, data=data)
+
+
+#: Mensagens só sociais, como o roteador de verdade reconheceria (texto já sem acento).
+_SOCIAL = (
+    ("greeting", re.compile(r"^(oi+|ola|bom dia|boa tarde|boa noite|e ai)[\s,!.?]*(tudo bem)?[\s!.?]*$")),
+    ("thanks", re.compile(r"^(muito )?(obrigad[oa]|valeu)[\s!.]*$")),
+    ("goodbye", re.compile(r"^(tchau|ate mais|ate logo)[\s!.]*$")),
+)
+
+
+_LEVANTAMENTO = re.compile(
+    r"### (.+?) \(atende:.*?\nO que levantou:\n(.*?)(?=\nTrechos que ele usou|\n\n### |\n\nJunte)", re.S
+)
+
+
+def _compose(request: LlmRequest) -> LlmResult:
+    """Junta os levantamentos numa resposta só, um parágrafo por assunto, como o modelo faria."""
+    found = [(name, text.strip()) for name, text in _LEVANTAMENTO.findall(request.system) if not text.startswith("(")]
+    answer = "\n\n".join(f"Sobre {name.lower()}: {text}" for name, text in found)
+    data = {"answer": answer, "answered": bool(found)}
+    return LlmResult(json.dumps(data, ensure_ascii=False), input_tokens=700, output_tokens=80, data=data)
+
+
 def brain(model_id: str, request: LlmRequest) -> LlmResult:
     if request.schema is None:  # leitura de imagem (OCR)
         images = request.messages[-1].images
@@ -736,14 +791,28 @@ def brain(model_id: str, request: LlmRequest) -> LlmResult:
         return LlmResult(OCR_TEXT if legible else "", input_tokens=800, output_tokens=30)
     text = _plain(request.messages[-1].text)
     properties = (request.schema or {}).get("properties", {})
+    if "verdict" in properties:  # revisão pelas regras de conduta
+        return _review(request)
+    if "examples" in properties:  # sugestão de assuntos e perguntas
+        return _suggest(request)
+    if "answered" in properties and "needsHuman" not in properties:  # junta de vários especialistas
+        return _compose(request)
     if "intents" in properties:
         intents = []
+        hints = dict(_HINT.findall(request.system))
         for agent_id, _, intent, examples in _AGENT_BLOCK.findall(request.system):
-            words = {w for w in re.findall(r"[a-z0-9]{4,}", _plain(f"{intent} {examples}")) if w not in _STOPWORDS}
+            # Como o modelo de verdade, a Recepção também enxerga o trecho mais próximo das bases.
+            topic = f"{intent} {examples} {hints.get(agent_id, '')}"
+            words = {w for w in re.findall(r"[a-z0-9]{4,}", _plain(topic)) if w not in _STOPWORDS}
             hits = sum(1 for w in words if w in text)
             if hits:
                 intents.append({"agentId": agent_id, "confidence": min(0.97, 0.45 + hits * 0.17)})
-        data: dict[str, object] = {"intents": intents, "customerWantsHuman": bool(_PERSON.search(text))}
+        social = next((kind for kind, pattern in _SOCIAL if pattern.match(text)), "none")
+        data: dict[str, object] = {
+            "intents": [] if social != "none" else intents,
+            "customerWantsHuman": bool(_PERSON.search(text)),
+            "social": social,
+        }
     else:
         answer = next((a for k, a in CANNED.items() if k in text), None)
         sources: list[int] = []
@@ -947,6 +1016,24 @@ class _Chunks:
                     hits.append(Passage(d.id, d.title, bases[d.base_id].name, c.text, round(score, 4)))
         return sorted(hits, key=lambda p: p.score, reverse=True)[: query.limit]
 
+    async def sample(self, company_id: str, base_ids: Sequence[str], now: datetime, limit: int) -> Sequence[Passage]:
+        docs, bases = self._store.documents, self._store.bases
+        ready = [
+            d
+            for d in docs.values()
+            if d.company_id == company_id
+            and d.base_id in base_ids
+            and not bases[d.base_id].internal
+            and d.status(now) is DocumentStatus.READY
+        ]
+        found = [
+            Passage(d.id, d.title, bases[d.base_id].name, c.text, 0.0)
+            for d in sorted(ready, key=lambda d: d.updated_at, reverse=True)
+            for c in self._store.chunks.get(d.id, [])
+            if c.position < 2
+        ]
+        return found[:limit]
+
 
 class MemoryKnowledgeUnitOfWork:
     def __init__(self, store: KnowledgeStore) -> None:
@@ -1070,3 +1157,112 @@ class MemoryReportsReader:
             if asked:
                 questions.append(Question(asked[-1].text, h.at))
         return questions
+
+
+# ---------- canais ----------
+
+
+@dataclass
+class ChannelsStore:
+    telegram: dict[str, TelegramConnection] = field(default_factory=dict)
+    events: list[ChannelEvent] = field(default_factory=list)
+
+    def copy(self) -> ChannelsStore:
+        return ChannelsStore(dict(self.telegram), list(self.events))
+
+
+class _TelegramConnections:
+    def __init__(self, d: dict[str, TelegramConnection]) -> None:
+        self._d = d
+
+    async def get(self, company_id: str) -> TelegramConnection | None:
+        return self._d.get(company_id)
+
+    async def connected(self) -> Sequence[str]:
+        return [c for c, conn in self._d.items() if conn.receiving]
+
+    async def save(self, connection: TelegramConnection) -> None:
+        self._d[connection.company_id] = connection
+
+    async def delete(self, company_id: str) -> None:
+        self._d.pop(company_id, None)
+
+
+class _ChannelEvents:
+    def __init__(self, items: list[ChannelEvent]) -> None:
+        self._items = items
+
+    async def add(self, event: ChannelEvent) -> None:
+        self._items.append(event)
+
+    async def recent(self, company_id: str, limit: int) -> Sequence[ChannelEvent]:
+        # Mesmo horário (relógio fixo dos testes): o que entrou por último vem primeiro.
+        mine = [(e.at, n, e) for n, e in enumerate(self._items) if e.company_id == company_id]
+        return [e for _, _, e in sorted(mine, key=lambda t: (t[0], t[1]), reverse=True)][:limit]
+
+
+class MemoryChannelsUnitOfWork:
+    def __init__(self, store: ChannelsStore) -> None:
+        self._store = store
+
+    async def __aenter__(self) -> Self:
+        self._work = self._store.copy()
+        self.telegram = _TelegramConnections(self._work.telegram)
+        self.events = _ChannelEvents(self._work.events)
+        return self
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        return None
+
+    async def commit(self) -> None:
+        work = self._work.copy()
+        self._store.telegram, self._store.events = work.telegram, work.events
+
+
+GOOD_TOKEN = "123456789:AAH3kExemploDeTokenValido_1234567890"
+
+
+class FakeTelegram:
+    """Telegram falso: guarda o que foi enviado e entrega as atualizações que o teste enfileirar."""
+
+    def __init__(self) -> None:
+        self.valid_tokens = {GOOD_TOKEN}
+        self.bot = TelegramBot("AuroraCalcadosBot", "Aurora Calçados")
+        self.pending: list[TelegramUpdate] = []
+        self.sent: list[tuple[str, str]] = []
+        self.webhooks_deleted = 0
+        self.offsets: list[int] = []
+        self.unavailable = False
+        self.fail_send = False
+
+    def message(self, update_id: int, chat_id: str, text: str | None, name: str = "Joana Lima") -> None:
+        self.pending.append(TelegramUpdate(update_id, chat_id, name, text))
+
+    def _check(self, token: str) -> None:
+        if self.unavailable:
+            raise TelegramUnavailable("rede")
+        if token not in self.valid_tokens:
+            raise TelegramRejected("401")
+
+    async def get_me(self, token: str) -> TelegramBot:
+        self._check(token)
+        return self.bot
+
+    async def delete_webhook(self, token: str) -> None:
+        self._check(token)
+        self.webhooks_deleted += 1
+
+    async def get_updates(self, token: str, offset: int, wait_seconds: int) -> list[TelegramUpdate]:
+        self._check(token)
+        self.offsets.append(offset)
+        ready = [u for u in self.pending if u.update_id >= offset]
+        self.pending = []
+        return ready
+
+    async def send_message(self, token: str, chat_id: str, html: str) -> None:
+        self._check(token)
+        if self.fail_send:
+            raise TelegramUnavailable("blocked")
+        self.sent.append((chat_id, html))

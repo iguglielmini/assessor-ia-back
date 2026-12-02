@@ -15,15 +15,18 @@ from assessoria.scripts.seed import seed, seed_agents, seed_conversations, seed_
 from .fakes import (
     AgentsStore,
     AiStore,
+    ChannelsStore,
     ConversationStore,
     FakeProvider,
     FakeRateSource,
     FakeReader,
+    FakeTelegram,
     FixedClock,
     KnowledgeStore,
     MemoryAgentsUnitOfWork,
     MemoryAiUnitOfWork,
     MemoryAuditLog,
+    MemoryChannelsUnitOfWork,
     MemoryConversationUnitOfWork,
     MemoryKnowledgeUnitOfWork,
     MemoryReportsReader,
@@ -48,7 +51,7 @@ PASSWORDS = {
 
 @pytest.fixture
 def settings() -> Settings:
-    return Settings(environment="test", database_url="postgresql+asyncpg://unused/unused")
+    return Settings(environment="test", database_url="postgresql+asyncpg://unused/unused", telegram_polling=False)
 
 
 @pytest.fixture
@@ -115,6 +118,16 @@ async def knowledge_store(clock: FixedClock) -> KnowledgeStore:
 
 
 @pytest.fixture
+def channels_store() -> ChannelsStore:
+    return ChannelsStore()
+
+
+@pytest.fixture
+def telegram() -> FakeTelegram:
+    return FakeTelegram()
+
+
+@pytest.fixture
 def container(
     settings: Settings,
     store: MemoryStore,
@@ -127,6 +140,8 @@ def container(
     llm: FakeProvider,
     agents_store: AgentsStore,
     knowledge_store: KnowledgeStore,
+    channels_store: ChannelsStore,
+    telegram: FakeTelegram,
 ) -> Container:
     return build_container(
         settings,
@@ -145,6 +160,8 @@ def container(
         knowledge_uow=lambda: MemoryKnowledgeUnitOfWork(knowledge_store),
         document_reader=FakeReader(),
         reports_reader=MemoryReportsReader(chats, agents_store, ai_store, knowledge_store),
+        channels_uow=lambda: MemoryChannelsUnitOfWork(channels_store),
+        telegram_api=telegram,
     )
 
 

@@ -15,12 +15,14 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .config import Settings
+from .modules.agents.adapters.outbound.chat_intro import ChatIntro
 from .modules.agents.adapters.outbound.knowledge import BaseDirectory, DocumentSearch
 from .modules.agents.adapters.outbound.langgraph_runtime import LangGraphOrchestrator
 from .modules.agents.adapters.outbound.persistence.sqlalchemy import SqlAgentsUnitOfWork
 from .modules.agents.application.playbook import Playbook
 from .modules.agents.application.ports import AgentsUnitOfWorkFactory
 from .modules.agents.application.service import AgentsService
+from .modules.agents.application.suggestions import SuggestionService
 from .modules.ai.adapters.outbound.bcb_ptax import BcbPtaxRates
 from .modules.ai.adapters.outbound.conversation_stats import InboxConversationStats
 from .modules.ai.adapters.outbound.persistence.sqlalchemy import SqlAiUnitOfWork
@@ -30,10 +32,16 @@ from .modules.ai.application.ports import AiUnitOfWorkFactory, LLMProvider, Rate
 from .modules.ai.application.rates import DailyRate
 from .modules.ai.application.service import AiService
 from .modules.ai.domain.models import ProviderId
+from .modules.channels.adapters.outbound.conversations import ConversationsInbox
+from .modules.channels.adapters.outbound.persistence.sqlalchemy import SqlChannelsUnitOfWork
+from .modules.channels.adapters.outbound.polling import TelegramPolling
+from .modules.channels.adapters.outbound.sender import ChannelSender
+from .modules.channels.adapters.outbound.telegram_api import HttpTelegramApi
+from .modules.channels.application.ports import ChannelsUnitOfWorkFactory, TelegramApi
 from .modules.channels.application.service import ChannelsService
+from .modules.channels.application.telegram import TelegramPoller
 from .modules.conversations.adapters.outbound.agents_runtime import PublishedAgentsRuntime
 from .modules.conversations.adapters.outbound.persistence.sqlalchemy import SqlConversationUnitOfWork
-from .modules.conversations.adapters.outbound.sender import StoredOnlySender
 from .modules.conversations.adapters.outbound.team_directory import IdentityTeamDirectory
 from .modules.conversations.application.customer_chat import CustomerChatService
 from .modules.conversations.application.inbox import InboxService
@@ -76,11 +84,14 @@ class Container:
     ai: AiService
     models: ModelGateway
     agents: AgentsService
+    agent_suggestions: SuggestionService
     knowledge: KnowledgeService
     knowledge_queue: InProcessQueue
     retriever: Retriever
     reports: ReportsService
     channels: ChannelsService
+    telegram_poller: TelegramPoller
+    telegram_polling: TelegramPolling
     redactor: PiiRedactor
     widget_limiter: SlidingWindowLimiter
     engine: AsyncEngine | None = None
@@ -94,8 +105,11 @@ class Container:
             await self.knowledge.resume()
         except (OSError, SQLAlchemyError):
             logging.getLogger(__name__).warning("não foi possível retomar o processamento dos documentos")
+        if self.settings.telegram_polling:
+            self.telegram_polling.start()
 
     async def close(self) -> None:
+        await self.telegram_polling.close()
         await self.knowledge_queue.close()
         if self.engine is not None:
             await self.engine.dispose()
@@ -119,6 +133,8 @@ def build_container(
     knowledge_uow: KnowledgeUnitOfWorkFactory | None = None,
     document_reader: DocumentReader | None = None,
     reports_reader: ReportsReader | None = None,
+    channels_uow: ChannelsUnitOfWorkFactory | None = None,
+    telegram_api: TelegramApi | None = None,
 ) -> Container:
     engine = None
     if (
@@ -129,6 +145,7 @@ def build_container(
         or agents_uow is None
         or knowledge_uow is None
         or reports_reader is None
+        or channels_uow is None
     ):
         engine = make_engine(settings.database_url)
         session_factory = make_session_factory(engine)
@@ -159,6 +176,11 @@ def build_container(
         knowledge_uow = knowledge_uow or sql_knowledge_uow
         agents_uow = agents_uow or sql_agents_uow
 
+        def sql_channels_uow() -> SqlChannelsUnitOfWork:
+            return SqlChannelsUnitOfWork(session_factory, cipher)
+
+        channels_uow = channels_uow or sql_channels_uow
+
     hasher = hasher or Argon2PasswordHasher()
     tokens = tokens or SecretTokenGenerator()
     clock = clock or SystemClock()
@@ -174,9 +196,28 @@ def build_container(
     knowledge_queue = InProcessQueue(processor.process)
     knowledge = KnowledgeService(knowledge_uow, knowledge_queue, clock)
     retriever = Retriever(knowledge_uow, models, clock)
-    playbook = Playbook(models, DocumentSearch(retriever))
-    agents = AgentsService(agents_uow, LangGraphOrchestrator(playbook), redactor, clock, BaseDirectory(knowledge_uow))
-    inbox = InboxService(conversations_uow, IdentityTeamDirectory(uow), sender or StoredOnlySender(), audit, clock)
+    document_search = DocumentSearch(retriever)
+    playbook = Playbook(models, document_search)
+    agents = AgentsService(
+        agents_uow,
+        LangGraphOrchestrator(playbook),
+        redactor,
+        clock,
+        BaseDirectory(knowledge_uow),
+        ChatIntro(conversations_uow),
+    )
+    telegram_api = telegram_api or HttpTelegramApi()
+    sender = sender or ChannelSender(channels_uow, telegram_api, clock)
+    inbox = InboxService(conversations_uow, IdentityTeamDirectory(uow), sender, audit, clock)
+    customer_chat = CustomerChatService(
+        conversations_uow,
+        agent or PublishedAgentsRuntime(agents),
+        redactor,
+        tokens,
+        clock,
+        timedelta(days=settings.widget_session_ttl_days),
+    )
+    telegram_poller = TelegramPoller(channels_uow, telegram_api, ConversationsInbox(customer_chat), clock)
     return Container(
         settings=settings,
         auth=AuthService(uow, hasher, tokens, clock, settings.session_ttl),
@@ -184,22 +225,18 @@ def build_container(
         company=CompanyService(uow),
         chat_settings=ChatSettingsService(conversations_uow),
         inbox=inbox,
-        customer_chat=CustomerChatService(
-            conversations_uow,
-            agent or PublishedAgentsRuntime(agents),
-            redactor,
-            tokens,
-            clock,
-            timedelta(days=settings.widget_session_ttl_days),
-        ),
+        customer_chat=customer_chat,
         ai=AiService(ai_uow, providers, InboxConversationStats(conversations_uow), clock, rates, knowledge),
         models=models,
         agents=agents,
+        agent_suggestions=SuggestionService(models, document_search, BaseDirectory(knowledge_uow)),
         knowledge=knowledge,
         knowledge_queue=knowledge_queue,
         retriever=retriever,
         reports=ReportsService(reports_reader, redactor, clock),
-        channels=ChannelsService(settings.public_api_url),
+        channels=ChannelsService(channels_uow, telegram_api, clock, settings.public_api_url),
+        telegram_poller=telegram_poller,
+        telegram_polling=TelegramPolling(telegram_poller),
         redactor=redactor,
         widget_limiter=SlidingWindowLimiter(settings.widget_rate_limit_per_minute, timedelta(minutes=1), clock),
         engine=engine,

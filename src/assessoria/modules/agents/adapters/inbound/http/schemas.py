@@ -27,11 +27,13 @@ class HandoffRulesIO(CamelModel):
 
 
 class RouterConfigIn(CamelModel):
-    guidelines: str = Field(max_length=4000)
+    guidelines: str = Field(max_length=8000)
     fallback: Fallback
     confidence_threshold: float = Field(ge=0.3, le=0.95)
     max_intents_per_message: int = Field(ge=1, le=3)
     handoff_rules: HandoffRulesIO
+    #: Revisão das respostas pelas regras de conduta. Sem o campo (front antigo), fica ligada.
+    review_answers: bool = True
 
     def to_domain(self) -> RouterConfig:
         r = self.handoff_rules
@@ -41,6 +43,7 @@ class RouterConfigIn(CamelModel):
             confidence_threshold=self.confidence_threshold,
             max_intents_per_message=self.max_intents_per_message,
             handoff_rules=HandoffRules(r.no_answer, r.customer_asks, r.misunderstandings, r.tool_failure),
+            review_answers=self.review_answers,
         )
 
 
@@ -61,6 +64,7 @@ class RouterOut(RouterConfigIn):
                 misunderstandings=r.misunderstandings,
                 tool_failure=r.tool_failure,
             ),
+            review_answers=config.review_answers,
             state=state,
         )
 
@@ -134,6 +138,16 @@ class AgentsConfigOut(CamelModel):
             published_by=view.published_by,
             pending_changes=view.pending_changes,
         )
+
+
+class SuggestIn(CamelModel):
+    name: str = Field(default="", max_length=200)
+    base_ids: list[str] = Field(max_length=50)
+
+
+class SuggestOut(CamelModel):
+    intent: str
+    examples: list[str]
 
 
 class TestMessageIn(CamelModel):

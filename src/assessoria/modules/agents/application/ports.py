@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import TracebackType
@@ -95,9 +95,18 @@ class Team:
     router: RouterConfig
     members: tuple[TeamMember, ...]
     version: int | None
+    #: Como a Recepção se apresenta no primeiro contato. Vazio no atendimento de verdade, em que o
+    #: aviso de privacidade (que já apresenta o assessor) sai antes, pelo módulo de conversas.
+    introduction: str = ""
 
     def member(self, agent_id: str) -> TeamMember | None:
         return next((m for m in self.members if m.id == agent_id), None)
+
+
+class AssistantIntro(Protocol):
+    """A apresentação do assessor (nome e aviso de privacidade), para o simulador abrir como o chat."""
+
+    async def introduction(self, company_id: str) -> str: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,7 +161,23 @@ class Reference:
 
 
 class KnowledgeSearch(Protocol):
-    """Busca nos documentos das bases do especialista. Implementado sobre o módulo de conhecimento."""
+    """Busca nos documentos das bases dos assistentes. Implementado sobre o módulo de conhecimento."""
+
+    async def peek(
+        self,
+        company_id: str,
+        groups: Mapping[str, Sequence[str]],
+        question: str,
+        *,
+        run_id: str,
+        conversation_id: str | None,
+    ) -> dict[str, Reference]:
+        """O trecho mais próximo da pergunta nas bases de cada assistente (id do assistente → trecho)."""
+        ...
+
+    async def sample(self, company_id: str, base_ids: Sequence[str], limit: int) -> list[Reference]:
+        """O começo dos documentos dessas bases, para sugerir assuntos e perguntas."""
+        ...
 
     async def search(
         self,
