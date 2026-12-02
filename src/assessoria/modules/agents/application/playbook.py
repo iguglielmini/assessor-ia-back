@@ -2,6 +2,10 @@
 
 O grafo do LangGraph (adaptador) só liga as etapas; o que cada etapa faz está aqui:
 
+0. `search_query`: antes de buscar nas bases, a pergunta vira uma consulta de busca completa, com o
+   histórico resolvido e os termos que um documento usaria ("quando eu saio de campo?" vira algo como
+   "regras de eliminação: quando o jogador é considerado eliminado e deve sair do campo"). Pergunta
+   curta e coloquial, sozinha, acha trechos errados.
 1. `route`: o roteador lê a mensagem e devolve, por saída estruturada, a confiança de cada
    especialista e se o cliente pediu uma pessoa. Além do nome, dos assuntos e dos exemplos, ele vê o
    trecho mais próximo da pergunta nas bases de cada assistente: assim sabe o que cada um **sabe**,
@@ -13,7 +17,8 @@ O grafo do LangGraph (adaptador) só liga as etapas; o que cada etapa faz está 
 3. `compose`: com mais de um especialista, junta os levantamentos numa resposta única e coerente
    (se o cliente pediu uma comparação, compara), citando as fontes de todos.
 4. `review`: com a revisão ligada, um passo confere a resposta que vai ao cliente (a de um
-   especialista ou a junta) contra as regras de conduta: mantém, reescreve ou passa para a equipe.
+   especialista ou a junta) contra as regras de conduta e contra os trechos que ela usou: mantém,
+   reescreve ou passa para a equipe. Pergunta ampla ou ambígua não é motivo para passar.
 5. `decide`: monta as partes e aplica as regras de transbordo do roteador.
 
 Tudo o que vai para o modelo já chegou redigido (`[CPF_1]`, `[TELEFONE_1]`…).
@@ -21,6 +26,8 @@ Tudo o que vai para o modelo já chegou redigido (`[CPF_1]`, `[TELEFONE_1]`…).
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -57,6 +64,8 @@ HINT_LENGTH = 400
 REVIEW_MAX_TOKENS = 2048
 
 ROUTER_MAX_TOKENS = 2048
+SEARCH_QUERY_MAX_TOKENS = 512
+SEARCH_QUERY_LENGTH = 500
 SPECIALIST_MAX_TOKENS = 4096
 COMPOSE_MAX_TOKENS = 4096
 
@@ -81,6 +90,8 @@ class Route:
     failed: bool = False
     #: "greeting", "thanks" ou "goodbye" quando a mensagem é só isso; "none" no resto.
     social: str = "none"
+    #: A pergunta reescrita para a busca nas bases (vazia: busca com o texto do cliente).
+    search_query: str = ""
 
     @property
     def chosen(self) -> tuple[IntentScore, ...]:
@@ -117,19 +128,131 @@ def _messages(turn: Turn) -> tuple[LlmMessage, ...]:
     return (*lines, LlmMessage("user", turn.text))
 
 
-def _hint(reference: Reference | None) -> str:
+_STOPWORDS = frozenset(
+    [
+        "que",
+        "qual",
+        "quais",
+        "quando",
+        "onde",
+        "como",
+        "para",
+        "com",
+        "por",
+        "pra",
+        "pro",
+        "sobre",
+        "isso",
+        "essa",
+        "esse",
+        "esta",
+        "este",
+        "uma",
+        "uns",
+        "umas",
+        "dos",
+        "das",
+        "nos",
+        "nas",
+        "pelo",
+        "pela",
+        "tem",
+        "ter",
+        "sou",
+        "ser",
+        "voce",
+        "voces",
+        "meu",
+        "minha",
+        "seu",
+        "sua",
+        "mais",
+        "muito",
+    ]
+)
+
+
+def _plain(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c))
+
+
+def _terms(focus: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]{3,}", _plain(focus)) if w not in _STOPWORDS}
+
+
+def excerpt(text: str, focus: str, length: int = HINT_LENGTH) -> str:
+    """O pedaço do trecho que mais tem a ver com a pergunta (não o começo dele).
+
+    Os trechos têm uns 3 mil caracteres e tratam de vários assuntos; a Recepção vê só `length`. Cada
+    janela começa numa frase e ganha um ponto por palavra da pergunta que aparece nela, sem acento e
+    também sem espaços ("forfun" acha "For Fun"). Empate fica com a primeira.
+    """
+    text = " ".join(text.split())
+    if len(text) <= length:
+        return text
+    terms = _terms(focus)
+    starts = [0, *(m.end() for m in re.finditer(r"[.!?:;•]\s+", text) if m.end() < len(text))]
+    best, best_key = 0, (-1, 0.0)
+    for start in starts:
+        window = _plain(text[start : start + length])
+        compact = re.sub(r"[\s\-_.]", "", window)
+        found = [t for t in terms if t in window or t in compact]
+        # Mais palavras primeiro; no empate, a janela em que a primeira delas aparece mais cedo.
+        first = min((_offset(window, compact, t) for t in found), default=1.0)
+        key = (len(found), -first)
+        if key > best_key:
+            best, best_key = start, key
+    piece = text[best : best + length]
+    if best + length < len(text):
+        piece = piece.rsplit(" ", 1)[0] + "…"
+    return ("…" if best else "") + piece
+
+
+def _offset(window: str, compact: str, term: str) -> float:
+    """Onde a palavra aparece na janela, de 0 (início) a 1 (fim)."""
+    if term in window:
+        return window.index(term) / len(window)
+    return compact.index(term) / max(len(compact), 1)
+
+
+def _hint(reference: Reference | None, focus: str = "") -> str:
     if reference is None:
         return ""
-    text = " ".join(reference.text.split())
-    text = text if len(text) <= HINT_LENGTH else text[:HINT_LENGTH].rsplit(" ", 1)[0] + "…"
+    text = excerpt(reference.text, focus)
     return f"\n  trecho mais próximo nas bases dele ({reference.title}): «{text}»"
 
 
-def router_request(team: Team, turn: Turn, hints: dict[str, Reference] | None = None) -> LlmRequest:
+def search_query_request(team: Team, turn: Turn) -> LlmRequest:
+    """Reescreve a última mensagem como uma consulta de busca nos documentos da empresa."""
+    topics = "\n".join(f"- {m.draft.name}: {m.draft.intent}" for m in team.members)
+    system = (
+        "Você prepara a busca nos documentos de uma empresa. Os documentos tratam destes assuntos:\n"
+        f"{topics}\n\n"
+        "Reescreva a última mensagem do cliente como uma consulta de busca completa, em português, numa ou "
+        "duas frases:\n"
+        '- resolva o que depende do histórico ("e o outro?", "e no sábado?") com o assunto da conversa;\n'
+        "- mantenha as palavras do cliente e acrescente os termos que um documento sobre isso usaria "
+        "(sinônimos, o nome técnico da regra, do processo ou do produto);\n"
+        "- não responda a pergunta e não invente fatos: só descreva o que procurar.\n"
+        f"{_PRIVACY}"
+    )
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+        "additionalProperties": False,
+    }
+    return LlmRequest(system, _messages(turn), schema=schema, max_tokens=SEARCH_QUERY_MAX_TOKENS, effort=Effort.LOW)
+
+
+def router_request(
+    team: Team, turn: Turn, hints: dict[str, Reference] | None = None, search_query: str = ""
+) -> LlmRequest:
     hints = hints or {}
+    focus = f"{turn.text} {search_query}"
     agents = "\n".join(
         f"- id: {m.id}\n  nome: {m.draft.name}\n  atende: {m.draft.intent}\n"
-        f"  exemplos: {'; '.join(m.draft.examples) or '(nenhum)'}{_hint(hints.get(m.id))}"
+        f"  exemplos: {'; '.join(m.draft.examples) or '(nenhum)'}{_hint(hints.get(m.id), focus)}"
         for m in team.members
     )
     system = (
@@ -140,7 +263,8 @@ def router_request(team: Team, turn: Turn, hints: dict[str, Reference] | None = 
         "ter mais de um assunto. Deixe de fora quem não tem relação.\n"
         "Os exemplos são só uma ajuda: a pergunta do cliente não precisa se parecer com eles. O trecho mais "
         "próximo mostra o que o assistente sabe; se ele trata do que o cliente perguntou, a confiança deve ser "
-        "alta, mesmo com outras palavras.\n"
+        "alta, mesmo com outras palavras. Se o trecho de mais de um assistente trata do que o cliente "
+        "perguntou, escolha todos eles: a resposta final junta o que cada um sabe.\n"
         "Marque customerWantsHuman só quando o cliente pedir, com essas ou outras palavras, para falar com "
         'uma pessoa da equipe. Nome de cidade ou de produto não é pedido ("frete para João Pessoa" não é).\n'
         'Em social, diga se a mensagem é só um cumprimento (greeting, ex.: "oi", "bom dia, tudo bem?"), '
@@ -210,6 +334,9 @@ def specialist_request(
             "Use só o que está nas diretrizes, nas instruções e nos trechos acima. Se a resposta não estiver ali, "
             "não invente: marque answered como false e diga ao cliente, em uma frase, que vai confirmar com a "
             "equipe.\n"
+            "Se a pergunta for ampla ou a resposta mudar conforme o caso (modo, plano, produto, situação), "
+            "não deixe de responder: explique o que os trechos dizem para os casos principais e termine "
+            "perguntando qual é o caso do cliente.\n"
             "Em sources, liste os números dos trechos que você usou (vazio se não usou nenhum).\n"
             "Marque needsHuman como true só quando as instruções mandarem passar este caso para a equipe.\n"
             f"{_FORMAT}"
@@ -261,6 +388,9 @@ def compose_request(team: Team, turn: Turn, answers: Sequence[Answer]) -> LlmReq
         "pediu: se pediu uma comparação ou a diferença entre as coisas, compare ponto a ponto; se fez duas "
         "perguntas, responda as duas. Use só o que está nos levantamentos e trechos acima, sem inventar e sem "
         "repetir a mesma informação. Não fale de assistentes, levantamentos nem trechos: fale com o cliente.\n"
+        "Se os levantamentos trazem regras diferentes para a mesma coisa (de regulamentos, planos ou produtos "
+        "diferentes), não misture numa regra só: mostre cada uma com o nome de onde ela vem e, se não der "
+        "para saber qual vale para o cliente, termine perguntando. Se forem iguais, diga uma vez só.\n"
         "Se uma parte da pergunta não estiver em nenhum levantamento, diga numa frase, no fim, que vai confirmar "
         "essa parte com a equipe. Marque answered como false só se não deu para responder nada útil.\n"
         f"{_FORMAT}"
@@ -278,16 +408,29 @@ def compose_request(team: Team, turn: Turn, answers: Sequence[Answer]) -> LlmReq
 def review_request(team: Team, turn: Turn, answer: Answer) -> LlmRequest:
     members = answer.combined_from or (answer.member,)
     conduct = "\n\n".join(f"Como o assistente {m.draft.name} deve agir:\n{m.draft.instructions}" for m in members)
+    if answer.passages:
+        quotes = "\n\n".join(f"[{n}] {p.title} ({p.base_name})\n{p.text}" for n, p in enumerate(answer.passages, 1))
+        evidence = f"Trechos dos documentos da empresa que a resposta usou:\n{quotes}\n\n"
+    else:
+        evidence = (
+            "A resposta não citou trechos dos documentos: os fatos dela precisam estar nas regras ou nas "
+            "instruções acima.\n\n"
+        )
     system = (
         "Você revisa respostas de um atendimento antes de elas irem para o cliente.\n\n"
         f"Regras de conduta da empresa:\n{team.router.guidelines}\n\n"
         f"{conduct}\n\n"
-        "Confira se a resposta proposta segue as regras de conduta e o jeito de agir do assistente.\n"
+        f"{evidence}"
+        "Confira se a resposta proposta segue as regras de conduta e o jeito de agir do assistente, e se o "
+        "que ela afirma está nos trechos, nas regras ou nas instruções.\n"
         "- verdict ok: a resposta segue tudo. Devolva a resposta igual em answer.\n"
-        "- verdict rewrite: algo fere as regras (tom, promessa, assunto proibido, dado que não podia sair). "
-        "Reescreva em answer corrigindo só isso, sem inventar fatos novos.\n"
-        "- verdict handoff: não dá para responder sem ferir as regras. Explique em reason, numa frase para a "
-        "equipe, qual regra seria ferida.\n"
+        "- verdict rewrite: algo fere as regras (tom, promessa, assunto proibido, dado que não podia sair) ou "
+        "afirma o que não está nos trechos. Reescreva em answer corrigindo só isso (tire o que não tem "
+        "base), sem inventar fatos novos.\n"
+        "- verdict handoff: só quando não dá para responder nada sem ferir uma regra de conduta. Explique "
+        "em reason, numa frase para a equipe, qual regra seria ferida.\n"
+        "Pergunta ampla ou ambígua não é motivo para handoff: se a resposta cobre os casos principais e "
+        "pergunta qual é o do cliente, está certa.\n"
         'Escreva em português e mantenha a formatação da resposta (parágrafos, listas com "- " ou "1. " '
         "e **negrito**).\n"
         f"{_PRIVACY}"
@@ -318,17 +461,29 @@ class Playbook:
         if not team.members:
             return Route((), customer_wants_human=False)
         hints: dict[str, Reference] = {}
+        query = ""
         groups = {m.id: m.draft.base_ids for m in team.members if m.draft.base_ids}
         if self._knowledge is not None and groups:
+            query = await self.search_query(team, turn, ctx)
             hints = await self._knowledge.peek(
-                ctx.company_id, groups, turn.text, run_id=ctx.run_id, conversation_id=ctx.conversation_id
+                ctx.company_id, groups, query or turn.text, run_id=ctx.run_id, conversation_id=ctx.conversation_id
             )
         call = CallContext(ctx.company_id, Stage.ROUTER, ctx.conversation_id, ctx.run_id)
         try:
-            result = await self._model.generate(call, router_request(team, turn, hints))
+            result = await self._model.generate(call, router_request(team, turn, hints, query))
         except ModelUnavailable:
-            return Route((), customer_wants_human=False, failed=True)
-        return parse_route(team, result.data or {})
+            return Route((), customer_wants_human=False, failed=True, search_query=query)
+        return replace(parse_route(team, result.data or {}), search_query=query)
+
+    async def search_query(self, team: Team, turn: Turn, ctx: RunContext) -> str:
+        """A pergunta como consulta de busca. Se o modelo falhar, a busca usa o texto do cliente."""
+        call = CallContext(ctx.company_id, Stage.ROUTER, ctx.conversation_id, ctx.run_id)
+        try:
+            result = await self._model.generate(call, search_query_request(team, turn))
+        except ModelUnavailable:
+            return ""
+        query = " ".join(str((result.data or {}).get("query") or "").split())
+        return query[:SEARCH_QUERY_LENGTH]
 
     async def answer(self, team: Team, member: TeamMember, turn: Turn, ctx: RunContext, route: Route) -> Answer:
         others = [i.agent_name for i in route.chosen if i.agent_id != member.id]
@@ -337,7 +492,7 @@ class Playbook:
             references = await self._knowledge.search(
                 ctx.company_id,
                 member.draft.base_ids,
-                turn.text,
+                route.search_query or turn.text,
                 run_id=ctx.run_id,
                 conversation_id=ctx.conversation_id,
                 agent_id=member.id,
@@ -369,7 +524,10 @@ class Playbook:
         data = result.data or {}
         text = str(data.get("answer") or "").strip()
         answered = bool(data.get("answered")) and bool(text)
-        return Answer(members[0], text, answered, needs_human, sources=sources, combined_from=members)
+        passages = tuple(dict.fromkeys(p for a in answers for p in a.passages))
+        return Answer(
+            members[0], text, answered, needs_human, sources=sources, passages=passages, combined_from=members
+        )
 
     async def review(self, team: Team, turn: Turn, ctx: RunContext, answer: Answer) -> Answer:
         """Confere a resposta contra as regras de conduta. Só revisa o que vai de fato para o cliente."""

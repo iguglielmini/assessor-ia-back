@@ -303,3 +303,123 @@ async def test_ninguem_achou_nada_vira_uma_resposta_so(ready: Container, store: 
     assert not _calls_with(llm, "Você escreve a resposta final")
     assert len(result.parts) == 1 and result.parts[0].agent_id is None
     assert result.outcome is Outcome.HANDOFF and result.handoff is HandoffKind.NO_ANSWER
+
+
+# ---------- busca pela pergunta reescrita, revisão com os trechos ----------
+
+
+def _rewrites_to(llm: FakeProvider, query: str) -> None:
+    original = llm.respond
+
+    def respond(model_id: str, request: LlmRequest) -> LlmResult:
+        if "Você prepara a busca" in request.system:
+            data = {"query": f"  {query}  "}
+            return LlmResult("{}", input_tokens=10, output_tokens=5, data=data)
+        return original(model_id, request)
+
+    llm.respond = respond
+
+
+async def test_busca_nas_bases_usa_a_pergunta_reescrita(
+    ready: Container, store: MemoryStore, llm: FakeProvider
+) -> None:
+    # Pergunta curta e coloquial: a busca vai com a consulta completa, com o histórico resolvido.
+    _rewrites_to(llm, "desconto no pagamento por Pix na tabela de preços")
+    history = [TurnLine("customer", "Quanto custa o tênis?"), TurnLine("bot", "R$ 349,90.")]
+    llm.embedded.clear()
+    await ready.agents.test(actor(store), SimulatorVersion.DRAFT, history, "e no outro jeito de pagar?")
+    # A Recepção vê o trecho achado pela consulta, não pelo "e no outro jeito de pagar?".
+    assert llm.embedded == ["desconto no pagamento por Pix na tabela de preços"]
+    router = next(r for _, r in llm.calls if "Assistentes disponíveis" in r.system)
+    assert "trecho mais próximo nas bases dele (Tabela de preços e numeração)" in router.system
+
+    # E o assistente busca com a mesma consulta.
+    _rewrites_to(llm, "desconto no Pix")
+    llm.embedded.clear()
+    result = await ask(ready, store, "Tem desconto no Pix?")
+    assert result.outcome is Outcome.ANSWERED
+    assert llm.embedded == ["desconto no Pix"] * 2
+    rewrite = _calls_with(llm, "Você prepara a busca")[0]
+    assert "Vendas:" in rewrite.system and rewrite.messages[-1].text == "e no outro jeito de pagar?"
+    assert [m.text for m in rewrite.messages[:-1]] == ["Quanto custa o tênis?", "R$ 349,90."]
+
+
+async def test_reescrita_que_falha_busca_com_o_texto_do_cliente(
+    ready: Container, store: MemoryStore, llm: FakeProvider
+) -> None:
+    original = llm.respond
+
+    def rewrite_fails(model_id: str, request: LlmRequest) -> LlmResult:
+        if "Você prepara a busca" in request.system:
+            from assessoria.modules.ai.application.ports import ProviderFailure
+
+            raise ProviderFailure("timeout")
+        return original(model_id, request)
+
+    llm.respond = rewrite_fails
+    llm.embedded.clear()
+    result = await ask(ready, store, "Tem desconto no Pix?")
+    assert result.outcome is Outcome.ANSWERED and result.parts[0].agent_name == "Vendas"
+    assert llm.embedded == ["Tem desconto no Pix?"] * 2
+
+
+async def test_revisao_confere_a_resposta_contra_os_trechos(
+    ready: Container, store: MemoryStore, llm: FakeProvider
+) -> None:
+    result = await ask(ready, store, "Tem desconto no Pix?")
+    assert result.outcome is Outcome.ANSWERED
+    [review] = _calls_with(llm, "Você revisa respostas")
+    # A revisão vê os trechos que o assistente usou: sem eles, não tem como conferir os fatos.
+    assert "Trechos dos documentos da empresa que a resposta usou" in review.system
+    assert "[1] Tabela de preços e numeração" in review.system
+    assert "Pergunta ampla ou ambígua não é motivo para handoff" in review.system
+
+    # Resposta só das instruções (sem trecho): a revisão sabe que não há documento citado.
+    llm.calls.clear()
+    await ask(ready, store, "Quanto custa o tênis?")
+    [review] = _calls_with(llm, "Você revisa respostas")
+    assert "A resposta não citou trechos dos documentos" in review.system
+
+
+async def test_junta_revisada_com_os_trechos_de_todos_e_sem_misturar_regras(
+    ready: Container, store: MemoryStore, llm: FakeProvider
+) -> None:
+    await ask(ready, store, "Tem desconto no Pix? E aceitam devolução de produto com defeito?")
+    [compose] = _calls_with(llm, "Você escreve a resposta final do atendimento")
+    assert "não misture numa regra só" in compose.system
+    [review] = _calls_with(llm, "Você revisa respostas")
+    assert review.system.count("\n[") >= 2  # trechos dos dois assistentes
+    router = next(r for _, r in llm.calls if "Assistentes disponíveis" in r.system)
+    assert "escolha todos eles" in router.system
+    survey = _calls_with(llm, "você NÃO fala com o cliente agora")[0]
+    assert "termine perguntando" not in survey.system  # só quem fala com o cliente pergunta o caso
+    single = await ask(ready, store, "Tem desconto no Pix?")
+    assert single.outcome is Outcome.ANSWERED
+    assert any("termine perguntando qual é o caso do cliente" in r.system for _, r in llm.calls)
+
+
+# ---------- dica da Recepção: o pedaço do trecho que tem a ver com a pergunta ----------
+
+_GUIDE = (
+    "Modalidades e estilos de jogo. Existem vários formatos e cada campo organiza do seu jeito; não existe "
+    "um único regulamento universal para cada nome. Milsim: simulação militar longa, com logística, "
+    "patentes e missões que podem durar um fim de semana inteiro, exigindo equipamento completo e preparo. "
+    "Speedsoft: partidas rápidas em arenas pequenas, com foco em movimentação e réplicas leves. "
+    "For Fun: For Fun é um formato recreativo, geralmente descontraído e acessível a quem está começando, "
+    "com rodadas curtas e objetivos simples, como captura de bandeira ou controle de área. "
+    "Segurança: use sempre proteção facial e respeite a zona segura do campo."
+)
+
+
+def test_dica_mostra_o_pedaco_que_responde_e_nao_o_comeco() -> None:
+    from assessoria.modules.agents.application.playbook import HINT_LENGTH, excerpt
+
+    assert len(_GUIDE) > HINT_LENGTH
+    # "forfun" junto acha "For Fun" separado, mesmo no meio do trecho.
+    piece = excerpt(_GUIDE, "o que é forfun")
+    assert piece.startswith("…") and "For Fun é um formato recreativo" in piece
+    assert len(piece) <= HINT_LENGTH + 2
+    # Acento não atrapalha; sem nenhuma palavra em comum, fica o começo.
+    assert "Speedsoft" in excerpt(_GUIDE, "como é a movimentação no speedsoft")
+    assert excerpt(_GUIDE, "xyz").startswith("Modalidades e estilos")
+    assert excerpt("Curto.", "qualquer") == "Curto."

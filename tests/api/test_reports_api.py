@@ -71,7 +71,7 @@ async def test_canais_so_leitura_para_o_administrador(client: httpx.AsyncClient,
     }
     whatsapp = body["whatsapp"]
     assert whatsapp["status"] == "disconnected" and whatsapp["sandboxNumber"] == "+1 415 523 8886"
-    assert whatsapp["webhookUrl"] == "http://localhost:8000/webhooks/twilio/whatsapp"
+    assert whatsapp["webhookUrl"] == ""  # a URL nasce com as credenciais (tem uma chave por empresa)
     assert whatsapp["joinedNumbers"] == [] and whatsapp["accountSidMasked"] is None
     assert body["internal"] == {"status": "active", "lastEventAt": None}
     assert (await client.get("/channels/events", params={"limit": 20})).json() == []

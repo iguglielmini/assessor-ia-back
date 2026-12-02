@@ -1,4 +1,4 @@
-.PHONY: install dev db migrate seed seed-vazio test test-all lint format typecheck check
+.PHONY: install dev db migrate seed seed-vazio tunnel tunnel-url test test-all lint format typecheck check
 
 install:        ## Instala as dependências (inclusive as de desenvolvimento)
 	uv sync
@@ -17,6 +17,12 @@ seed-vazio:     ## Só a empresa, o administrador, o chat do site e as chaves de
 
 dev:            ## API com recarga automática em http://localhost:8000 (docs em /docs)
 	uv run uvicorn assessoria.main:app --factory --reload --port 8000
+
+tunnel:         ## Túnel público para o Twilio (WhatsApp); depois, make tunnel-url mostra a URL
+	docker compose --profile tunnel up -d tunnel
+
+tunnel-url:     ## A URL https://….trycloudflare.com do túnel, para o PUBLIC_API_URL do .env
+	docker compose logs tunnel 2>&1 | grep -o 'https://[a-z0-9-]*[.]trycloudflare[.]com' | tail -1
 
 test:           ## Testes com cobertura (falha abaixo de 90%)
 	uv run pytest --cov

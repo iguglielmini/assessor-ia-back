@@ -33,6 +33,7 @@ from tests.fakes import (
     ChannelsStore,
     ConversationStore,
     FakeTelegram,
+    FakeTwilio,
     FixedClock,
     MemoryChannelsUnitOfWork,
     MemoryStore,
@@ -313,7 +314,7 @@ async def test_resposta_da_equipe_sai_pelo_telegram(
     message = next(m for m in chats.messages.values() if m.conversation_id == conversation_id)
     team = replace(message, author=Author.AGENT, text="Oi, Joana! Aqui é a **Marina**.")
 
-    sender = ChannelSender(lambda: MemoryChannelsUnitOfWork(channels_store), telegram, clock)
+    sender = ChannelSender(lambda: MemoryChannelsUnitOfWork(channels_store), telegram, FakeTwilio(), clock)
     await sender.send(conversation, contact, team)
     assert telegram.sent[-1] == (CHAT, "Oi, Joana! Aqui é a <b>Marina</b>.")
 
@@ -325,13 +326,14 @@ async def test_resposta_da_equipe_sai_pelo_telegram(
     results = [e.result for e in channels_store.events if e.summary == "Resposta da equipe"]
     assert results == ["Entregue", "Não foi entregue", "O Telegram não está conectado"]
 
-    # Chat do site: nada a enviar. WhatsApp: ainda não, fica registrado sem o conteúdo.
+    # Chat do site: nada a enviar (o widget busca). WhatsApp desconectado: vira evento, sem o conteúdo.
     sent = len(telegram.sent)
     with caplog.at_level(logging.WARNING):
         await sender.send(replace(conversation, channel=Channel.INTERNAL), contact, team)
         await sender.send(replace(conversation, channel=Channel.WHATSAPP), contact, team)
     assert len(telegram.sent) == sent
-    assert "whatsapp" in caplog.text and "Marina" not in caplog.text
+    assert channels_store.events[-1].result == "O WhatsApp não está conectado"
+    assert "Marina" not in caplog.text
 
 
 # ---------- formatação ----------

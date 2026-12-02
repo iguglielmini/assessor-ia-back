@@ -1,7 +1,7 @@
 """Rotas dos canais (`src/features/channels/types.ts` e `src/lib/api/mock/channels.ts` do front).
 
-O Telegram é conectado de verdade (token cifrado, leitura contínua). O WhatsApp pelo Twilio vem
-depois: até lá, salvar as credenciais responde `409 not_available`.
+Telegram: token cifrado e leitura contínua. WhatsApp: Sandbox do Twilio, com credenciais cifradas
+e mensagens chegando pelo webhook (`webhooks.py`).
 """
 
 from __future__ import annotations
@@ -12,9 +12,8 @@ from fastapi import APIRouter, Query
 from pydantic import Field
 
 from assessoria.modules.channels.application.service import TWILIO_SANDBOX_NUMBER, ChannelsView
-from assessoria.modules.channels.domain.models import ChannelEvent
+from assessoria.modules.channels.domain.models import ChannelEvent, mask_phone
 from assessoria.modules.identity.adapters.inbound.http.dependencies import ActorDep, ContainerDep
-from assessoria.shared.domain.errors import Conflict
 from assessoria.shared.infrastructure.http.schemas import CamelModel, UtcDatetime
 
 router = APIRouter(prefix="/channels", tags=["channels"])
@@ -70,9 +69,21 @@ class ChannelsOut(CamelModel):
             if t
             else TelegramOut()
         )
-        return cls(
-            telegram=telegram, whatsapp=WhatsappOut(webhook_url=view.whatsapp_webhook_url), internal=InternalOut()
+        w = view.whatsapp
+        whatsapp = (
+            WhatsappOut(
+                status=w.status.value,
+                account_sid_masked=w.sid_masked,
+                join_code=w.join_code,
+                webhook_url=view.whatsapp_webhook_url,
+                joined_numbers=[mask_phone(n) for n in w.joined],
+                last_event_at=w.last_message_at,
+                error_message=w.error_message,
+            )
+            if w
+            else WhatsappOut(webhook_url=view.whatsapp_webhook_url)
         )
+        return cls(telegram=telegram, whatsapp=whatsapp, internal=InternalOut())
 
 
 class ChannelEventOut(CamelModel):
@@ -97,6 +108,12 @@ class ChannelEventOut(CamelModel):
 
 class TelegramTokenIn(CamelModel):
     token: str = Field(max_length=100)
+
+
+class TwilioCredentialsIn(CamelModel):
+    account_sid: str = Field(max_length=64)
+    auth_token: str = Field(max_length=128)
+    join_code: str = Field(max_length=64)
 
 
 class TelegramBotOut(CamelModel):
@@ -132,10 +149,14 @@ async def connect_telegram(body: TelegramTokenIn, actor: ActorDep, container: Co
 
 
 @router.post("/whatsapp")
+async def save_twilio(body: TwilioCredentialsIn, actor: ActorDep, container: ContainerDep) -> ChannelsOut:
+    view = await container.channels.save_twilio(actor, body.account_sid, body.auth_token, body.join_code)
+    return ChannelsOut.of(view)
+
+
 @router.post("/whatsapp/verify")
-async def whatsapp_not_available(actor: ActorDep, container: ContainerDep) -> ChannelsOut:
-    await container.channels.status(actor)  # mesma permissão das outras rotas
-    raise Conflict("O WhatsApp pelo Twilio chega na próxima etapa.", code="not_available")
+async def verify_whatsapp(actor: ActorDep, container: ContainerDep) -> ChannelsOut:
+    return ChannelsOut.of(await container.channels.verify_whatsapp(actor))
 
 
 @router.post("/{channel}/test")

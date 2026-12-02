@@ -22,13 +22,14 @@ from assessoria.modules.channels.domain.models import (
     EventKind,
     TelegramChat,
     TelegramConnection,
+    WhatsappConnection,
 )
 from assessoria.modules.identity.adapters.outbound.persistence.sqlalchemy import SqlUnitOfWork
 from assessoria.modules.identity.adapters.outbound.security import Argon2PasswordHasher
 from assessoria.scripts.seed import seed
 from assessoria.shared.infrastructure.db import make_engine, make_session_factory
 from assessoria.shared.infrastructure.privacy.crypto import AesGcmFieldCipher
-from tests.fakes import GOOD_TOKEN
+from tests.fakes import GOOD_TOKEN, TWILIO_SID, TWILIO_TOKEN
 
 from .test_postgres import TABLES, _alembic
 
@@ -104,3 +105,47 @@ async def test_conexao_cifrada_e_eventos(factory: async_sessionmaker[AsyncSessio
         await u.commit()
     async with uow() as u:
         assert await u.telegram.get("c_aurora") is None
+
+
+async def test_whatsapp_cifrado_e_ids_recebidos(factory: async_sessionmaker[AsyncSession]) -> None:
+    def uow() -> SqlChannelsUnitOfWork:
+        return SqlChannelsUnitOfWork(factory, CIPHER)
+
+    connection = WhatsappConnection(
+        "c_aurora", TWILIO_SID, TWILIO_TOKEN, "tight-deeply", "chave-123", ChannelStatus.SETUP, NOW
+    )
+    async with uow() as u:
+        assert await u.whatsapp.get("c_aurora") is None
+        await u.whatsapp.save(connection)
+        await u.commit()
+    joined = replace(connection, joined=("+558391177678", "+5511999990000"), last_message_at=NOW)
+    async with uow() as u:
+        assert await u.whatsapp.get("c_aurora") == connection
+        assert await u.whatsapp.by_webhook_key("chave-123") == connection
+        assert await u.whatsapp.by_webhook_key("outra") is None
+        await u.whatsapp.save(joined)
+        await u.commit()
+    async with uow() as u:
+        assert await u.whatsapp.get("c_aurora") == joined
+
+    # Em repouso: credenciais e números cifrados.
+    async with factory() as db:
+        row = (await db.execute(text("SELECT account_sid_enc, auth_token_enc, joined_enc FROM channel_whatsapp"))).one()
+    assert TWILIO_SID not in row.account_sid_enc and TWILIO_TOKEN not in row.auth_token_enc
+    assert "7678" not in row.joined_enc
+
+    # Ids recebidos: a segunda vez é reenvio; os antigos são esquecidos.
+    async with uow() as u:
+        assert await u.inbound_ids.remember("twilio:SM1", "c_aurora", NOW) is True
+        assert await u.inbound_ids.remember("twilio:SM0", "c_aurora", NOW - timedelta(days=8)) is True
+        await u.commit()
+    async with uow() as u:
+        assert await u.inbound_ids.remember("twilio:SM1", "c_aurora", NOW) is False
+        await u.inbound_ids.forget_before(NOW - timedelta(days=7))
+        await u.commit()
+    async with uow() as u:
+        assert await u.inbound_ids.remember("twilio:SM0", "c_aurora", NOW) is True
+        await u.whatsapp.delete("c_aurora")
+        await u.commit()
+    async with uow() as u:
+        assert await u.whatsapp.get("c_aurora") is None

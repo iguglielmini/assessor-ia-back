@@ -50,6 +50,28 @@ Opções consideradas para as regras:
   documentos dizem e um passo de junta escreve a resposta única, revisada uma vez. Custo igual ao de
   antes (2 assistentes + junta, no lugar de 2 assistentes + 2 revisões); o tempo aceito é de até 30 s.
 - **Respostas formatadas:** parágrafos, listas e negrito em markdown simples; o front mostra sem HTML.
+- **Busca pela pergunta reescrita e revisão com os trechos** (acrescentado no mesmo dia). Caso real:
+  "Quando eu saio de campo?" achava trechos errados nos dois manuais (score ~0,44: bebida,
+  speedloader, lista de equipes); reescrita como "quando o jogador deve sair do jogo eliminado", o
+  manual certo devolvia os trechos de ferido e crítico (0,53). O assistente respondeu sem base e a
+  revisão, que não recebia os trechos, mandou para a equipe dizendo que não dava para conferir.
+  Mudanças:
+  - antes da busca, uma chamada da etapa `router` (esforço baixo) reescreve a mensagem como consulta
+    de busca, com o histórico resolvido e os termos de documento. A Recepção e os assistentes buscam
+    com ela. Se falhar, a busca usa o texto do cliente;
+  - a revisão recebe os trechos que a resposta usou e confere os fatos contra eles. O que não tem
+    base é tirado (`rewrite`). `handoff` só quando uma regra de conduta seria ferida; pergunta ampla
+    ou ambígua não é motivo;
+  - pergunta ampla: o assistente responde os casos principais e termina perguntando qual é o do
+    cliente;
+  - a Recepção escolhe todos os assistentes cujo trecho trata do assunto, e a junta não mistura
+    regras diferentes de fontes diferentes: mostra cada uma com o nome de onde vem e pergunta.
+  Custo: uma chamada curta a mais por mensagem quando há bases (cerca de 1 s).
+- **Dica pelo pedaço certo do trecho** (acrescentado no mesmo dia). Caso real: "o que é forfun" achou
+  o trecho certo do guia de airsoft, mas a Recepção via só os 400 primeiros caracteres dele (sobre
+  S.A.R. e Real Action); "For Fun" estava no meio. Agora a dica é a janela do trecho com mais palavras
+  da pergunta e da consulta, comparando sem acento e sem espaços ("forfun" acha "For Fun").
+  Variações que não se parecem ("4fun") ficam para um glossário da empresa, se for aprovado.
 
 ## Consequências
 

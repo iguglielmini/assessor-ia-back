@@ -27,5 +27,12 @@ services:
       ENVIRONMENT: development
     ports: ["8000:8000"]
 
+  # Túnel para o Twilio alcançar a API (WhatsApp): "make tunnel". Sem conta; a URL muda a cada vez.
+  tunnel:
+    image: cloudflare/cloudflared:2025.11.1
+    profiles: [tunnel]
+    command: tunnel --no-autoupdate --url http://api:8000
+    depends_on: [api]
+
 volumes:
   pgdata:

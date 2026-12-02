@@ -119,7 +119,8 @@ container.py      ──►  todos (é o único que conhece as duas pontas)
 | `GET /reports/overview?period=today\|7d\|30d`, `GET /reports/live` | Painel |
 | `GET /channels`, `GET /channels/events` | estado dos canais e eventos recentes (sem conteúdo) |
 | `POST /channels/telegram/validate`, `POST /channels/telegram`, `POST /channels/{canal}/test`, `DELETE /channels/{canal}` | conectar, testar e desconectar o Telegram |
-| `POST /channels/whatsapp`, `POST /channels/whatsapp/verify` | `409 not_available` até a etapa do Twilio |
+| `POST /channels/whatsapp`, `POST /channels/whatsapp/verify` | salvar as credenciais do Twilio (conferidas e cifradas) e confirmar que a primeira mensagem chegou |
+| `POST /webhooks/twilio/whatsapp/{chave}`, `POST /webhooks/twilio/status/{chave}` | públicas, com assinatura do Twilio: mensagens do WhatsApp e avisos de entrega |
 | `GET /health` | verificação de saúde |
 
 Os demais contratos estão descritos no `docs/ARCHITECTURE.md` do front, por tela.
@@ -192,11 +193,12 @@ O grafo fica em `adapters/outbound/langgraph_runtime.py`; o que cada nó faz (pr
 saída estruturada, regras de transbordo) fica no `Playbook`, na camada de aplicação, sem framework.
 
 - **Rascunho e publicação.** Recepção e assistentes são editados como rascunho. Colocar no ar grava uma **foto imutável** do conjunto (`agent_publications`, versão 1, 2, 3…). O atendimento usa só a última versão publicada, então o roteador nunca aponta para um assistente fora do ar. O estado de cada item (`new`, `changed`, `published`) vem da comparação entre o rascunho e essa foto.
-- **Dicas pelo conteúdo** (decisão 0011): antes do roteador, `KnowledgeSearch.peek` busca a mensagem nas bases de cada assistente ativo (um embedding só) e passa ao roteador o trecho mais próximo de cada um. Se a busca falhar, o roteador segue sem dicas.
+- **Consulta de busca** (decisão 0011): quando algum assistente tem bases, uma chamada curta da etapa `router` reescreve a mensagem como consulta de busca (histórico resolvido, termos de documento). A Recepção e os assistentes buscam com ela; se falhar, com o texto do cliente.
+- **Dicas pelo conteúdo** (decisão 0011): antes do roteador, `KnowledgeSearch.peek` busca a consulta nas bases de cada assistente ativo (um embedding só) e passa ao roteador o trecho mais próximo de cada um. A dica é o pedaço de 400 caracteres do trecho com mais palavras da pergunta (sem acento e sem espaços), não o começo dele. Se a busca falhar, o roteador segue sem dicas.
 - **Roteador** (etapa `router`, esforço baixo): recebe nome, intenção, exemplos e a dica das bases de cada assistente **ativo** e devolve, por saída estruturada, `[{agentId, confidence}]` e `customerWantsHuman`. Escolhe até `maxIntentsPerMessage` assistentes acima de `confidenceThreshold`.
 - **Especialistas** (etapa `specialists`, esforço médio), em paralelo: respondem com as **regras de conduta** (`guidelines`, inteiras em todo prompt), as próprias instruções ("como agir com o cliente") e os trechos das suas bases, e devolvem `{answer, answered, needsHuman}`.
 - **Vários assuntos: uma resposta só** (`combine`). Com mais de um especialista escolhido, cada um só faz o levantamento do que os documentos dele dizem (sem falar com o cliente) e um passo da etapa `specialists` junta tudo numa resposta única: se o cliente pediu uma comparação, compara. A parte sai assinada "A + B" (`agentId: null`), com as fontes de todos sem repetir. A revisão roda uma vez, na resposta final. Se a junta falhar, cada especialista aparece separado e a execução registra `compose_unavailable`. Se nenhum achou nada, sai uma mensagem só (e o transbordo `no_answer`, se ligado). O agente pode levar até cerca de 30 s.
-- **Revisão** (`reviewAnswers`, ligada por padrão): depois de cada assistente, outra chamada da etapa `specialists` confere a resposta contra as regras de conduta e devolve `ok`, `rewrite` (resposta corrigida) ou `handoff`. Falha na revisão deixa passar a resposta original (passo `review_unavailable`).
+- **Revisão** (`reviewAnswers`, ligada por padrão): depois de cada assistente, outra chamada da etapa `specialists` confere a resposta contra as regras de conduta e contra os trechos que ela usou, e devolve `ok`, `rewrite` (resposta corrigida, sem o que não tem base) ou `handoff` (só quando uma regra seria ferida; pergunta ampla não é motivo: o assistente responde os casos principais e pergunta qual é o do cliente). Falha na revisão deixa passar a resposta original (passo `review_unavailable`).
 - **Regras de transbordo** (`guard`), na ordem:
 
 | Situação | Resultado | Motivo na tela | Motivo na conversa |
@@ -215,7 +217,7 @@ saída estruturada, regras de transbordo) fica no `Playbook`, na camada de aplic
 - **Cada execução** vira uma linha em `agent_runs` (versão, se foi teste, resultado, motivo, intenções com a confiança, passos, latência, erro), **sem texto**. É a base do Painel na fatia 5.
 - **Simulador** (`POST /agents/test`, `agents:test`): roda o mesmo grafo no rascunho ou no publicado e responde na hora. O front menciona `run_id` + consulta, mas o contrato atual já é síncrono. A conversa de teste também é redigida antes do modelo.
 - **Conversa social:** o roteador também devolve `social` (`greeting`, `thanks`, `goodbye` ou `none`). Mensagem só social é respondida pela própria Recepção, sem chamar assistente (`outcome: greeted`). No primeiro contato ela diz em que pode ajudar (os nomes dos assistentes ativos); no simulador, abre antes com a apresentação do aviso de privacidade (`AssistantIntro`, lida das Configurações do chat), porque no atendimento de verdade esse aviso já sai antes, pelo módulo de conversas. "Oi, quanto custa?" não é social: vai para os assistentes.
-- **Formatação das respostas:** os assistentes escrevem com parágrafos curtos, listas (`- `, `1. `) e `**negrito**`; a revisão mantém a formatação. O front mostra isso com `RichText` (sem HTML). Para o WhatsApp, a fatia 4 converte `**x**` em `*x*`.
+- **Formatação das respostas:** os assistentes escrevem com parágrafos curtos, listas (`- `, `1. `) e `**negrito**`; a revisão mantém a formatação. O front mostra isso com `RichText` (sem HTML). O Telegram recebe HTML; o WhatsApp recebe `*x*`.
 - **Nada publicado:** no atendimento, a conversa vai para a fila ("Nenhum agente no ar").
 - **Sugerir com IA** (`POST /agents/suggest`, `agents:manage`): lê o começo dos documentos válidos das bases (`ChunkRepository.sample`) e devolve `{intent, examples}` (até 6). Erros: `422 no_bases`, `422 no_documents`, `503 suggestion_unavailable`.
 
@@ -334,7 +336,30 @@ InboxService.send_message (equipe) → ChannelSender → sendMessage
 - **Eventos** (`channel_events`): só tipo, resumo genérico e resultado ("Respondida em 3,2 s"). Nunca o
   conteúdo nem o nome do cliente. O token vai na URL da API do Telegram, então o log do httpx fica em
   WARNING e os erros de rede são trocados por erros sem a URL.
-- **WhatsApp**: as rotas respondem `409 not_available` até a etapa do Twilio.
+
+### WhatsApp pelo Sandbox do Twilio (decisão 0013)
+
+```
+Twilio → POST /webhooks/twilio/whatsapp/{chave}  (assinatura, reenvio, 200 na hora)
+  └─ em segundo plano: WhatsappInbound.deliver → ConversationsInbox → CustomerChatService
+       └─ respostas → WhatsappSender → API REST do Twilio (do número do Sandbox)
+Twilio → POST /webhooks/twilio/status/{chave}   (só falha vira evento)
+InboxService.send_message (equipe) → ChannelSender → WhatsappSender
+```
+
+- **Salvar** (`POST /channels/whatsapp`): Account SID, Auth Token e o código do `join`. A API confere a conta
+  no Twilio (`422 twilio_auth_failed` se ele recusar) e guarda cifrado. A tela vê `AC••••` + 4 caracteres e a
+  URL do webhook, com uma chave aleatória por empresa que se mantém ao salvar a mesma conta de novo.
+- **Verificar**: `setup` → `connected` quando a primeira mensagem chegou com assinatura válida (`409 not_joined`
+  antes). O `join` não chega ao webhook; a tela pede um "oi" depois dele. Em `setup` o bot já responde.
+- **Webhook**: confere `X-Twilio-Signature` sobre `PUBLIC_API_URL` + caminho (o túnel), ignora o mesmo
+  `MessageSid` (7 dias), responde TwiML vazio e atende depois. Mensagens do mesmo número em ordem.
+- **Envio**: `**negrito**` vira `*negrito*`; respostas acima de 1600 caracteres são quebradas por parágrafo.
+  Recusas do Twilio viram eventos com o motivo (63016: passou de 24 horas; 63015: saiu do Sandbox).
+  Credenciais recusadas no envio deixam o canal em `error`, com a mensagem para salvar de novo.
+- **Teste**: vai para o último número que falou com o Sandbox; a tela mostra `+55 83 ••••-7678`.
+- **Túnel em desenvolvimento**: `make tunnel` e `make tunnel-url`; a URL vai no `PUBLIC_API_URL` do `.env`
+  (`docker compose up -d api` para valer) e no Sandbox do Twilio. Com https, cada envio pede o aviso de entrega.
 
 ## Configurações
 
@@ -414,14 +439,15 @@ A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 - O limite de requisições fica na memória do processo. Troque por Redis antes de rodar mais de uma réplica.
 - Tela no front para a empresa copiar o código do widget e cadastrar os sites permitidos, o nome do assistente e o link da política. Hoje isso só vem do seed (`wk_aurora_demo`, `http://localhost:3000`).
 - O script do widget (o que a empresa cola no site) ainda não existe. A API dele está pronta.
-- Envio pelo WhatsApp: a resposta da equipe fica gravada e o envio é registrado como pendente, até a etapa do Twilio.
 - Decisões jurídicas da LGPD: texto do aviso de privacidade, prazo de retenção (sugestão de 180 dias), exportar e anonimizar os dados de um cliente, rotação das chaves. Nada disso foi decidido no código.
 - **Preços e ids dos modelos** (`catalog.py`) foram conferidos nas páginas dos provedores em 2026-12-01. Confira de novo antes de produção.
 - O widget responde na mesma requisição, depois do agente (alguns segundos com modelo de verdade). Se ficar lento, a resposta pode ir para uma fila; o widget já busca as mensagens novas sozinho.
 - Chaves de provedor por empresa. Se a plataforma ganhar um administrador global, as chaves podem passar a ser da plataforma, como diz o comentário no front.
 - **Processamento de documentos dentro da API.** Basta com uma réplica; com mais de uma, troque o `InProcessQueue` por um worker com fila (por exemplo, arq com Redis) implementando a mesma porta `ProcessingQueue`.
 - Documentos grandes: o arquivo fica no banco (até 20 MB, cifrado). Se o volume crescer, um `FileVault` em S3/GCS com cifra do lado do servidor substitui sem mexer nas regras.
-- WhatsApp pelo Twilio (webhook com assinatura, exige túnel em desenvolvimento) e limite de tentativas no login: o resto da fatia 4.
+- Limite de tentativas no login: o que falta da fatia 4.
+- WhatsApp: o atendimento roda em segundo plano no processo da API (se ela cair no meio, a mensagem fica sem resposta) e a trava por número é em memória. Com mais de uma instância, levar para uma fila com worker (decisão 0013).
+- WhatsApp em produção: número próprio aprovado pela Meta no lugar do Sandbox; mensagens iniciadas pela empresa exigem templates. `uncertain_delivery` (sem confirmação depois de um tempo) ainda não é gerado.
 - Telegram com mais de uma instância da API: o `getUpdates` aceita um leitor por bot; para escalar, trocar para webhook (decisão 0012).
 - Chave revogada depois de salva: a chamada falha e cai no reserva, mas a tela não mostra `status: error`. Falta marcar o provedor quando a chamada responder `auth_failed`.
 - Não há rota para encerrar conversa (modo `closed`).

@@ -37,9 +37,11 @@ from .modules.channels.adapters.outbound.persistence.sqlalchemy import SqlChanne
 from .modules.channels.adapters.outbound.polling import TelegramPolling
 from .modules.channels.adapters.outbound.sender import ChannelSender
 from .modules.channels.adapters.outbound.telegram_api import HttpTelegramApi
-from .modules.channels.application.ports import ChannelsUnitOfWorkFactory, TelegramApi
+from .modules.channels.adapters.outbound.twilio_api import HttpTwilioApi
+from .modules.channels.application.ports import ChannelsUnitOfWorkFactory, TelegramApi, TwilioApi
 from .modules.channels.application.service import ChannelsService
 from .modules.channels.application.telegram import TelegramPoller
+from .modules.channels.application.whatsapp import WhatsappInbound, WhatsappSender
 from .modules.conversations.adapters.outbound.agents_runtime import PublishedAgentsRuntime
 from .modules.conversations.adapters.outbound.persistence.sqlalchemy import SqlConversationUnitOfWork
 from .modules.conversations.adapters.outbound.team_directory import IdentityTeamDirectory
@@ -92,6 +94,7 @@ class Container:
     channels: ChannelsService
     telegram_poller: TelegramPoller
     telegram_polling: TelegramPolling
+    whatsapp_inbound: WhatsappInbound
     redactor: PiiRedactor
     widget_limiter: SlidingWindowLimiter
     engine: AsyncEngine | None = None
@@ -135,6 +138,7 @@ def build_container(
     reports_reader: ReportsReader | None = None,
     channels_uow: ChannelsUnitOfWorkFactory | None = None,
     telegram_api: TelegramApi | None = None,
+    twilio_api: TwilioApi | None = None,
 ) -> Container:
     engine = None
     if (
@@ -207,7 +211,8 @@ def build_container(
         ChatIntro(conversations_uow),
     )
     telegram_api = telegram_api or HttpTelegramApi()
-    sender = sender or ChannelSender(channels_uow, telegram_api, clock)
+    twilio_api = twilio_api or HttpTwilioApi()
+    sender = sender or ChannelSender(channels_uow, telegram_api, twilio_api, clock, settings.public_api_url)
     inbox = InboxService(conversations_uow, IdentityTeamDirectory(uow), sender, audit, clock)
     customer_chat = CustomerChatService(
         conversations_uow,
@@ -217,7 +222,9 @@ def build_container(
         clock,
         timedelta(days=settings.widget_session_ttl_days),
     )
-    telegram_poller = TelegramPoller(channels_uow, telegram_api, ConversationsInbox(customer_chat), clock)
+    channels_inbox = ConversationsInbox(customer_chat)
+    telegram_poller = TelegramPoller(channels_uow, telegram_api, channels_inbox, clock)
+    whatsapp_sender = WhatsappSender(twilio_api, settings.public_api_url)
     return Container(
         settings=settings,
         auth=AuthService(uow, hasher, tokens, clock, settings.session_ttl),
@@ -234,9 +241,10 @@ def build_container(
         knowledge_queue=knowledge_queue,
         retriever=retriever,
         reports=ReportsService(reports_reader, redactor, clock),
-        channels=ChannelsService(channels_uow, telegram_api, clock, settings.public_api_url),
+        channels=ChannelsService(channels_uow, telegram_api, twilio_api, clock, settings.public_api_url),
         telegram_poller=telegram_poller,
         telegram_polling=TelegramPolling(telegram_poller),
+        whatsapp_inbound=WhatsappInbound(channels_uow, whatsapp_sender, channels_inbox, clock),
         redactor=redactor,
         widget_limiter=SlidingWindowLimiter(settings.widget_rate_limit_per_minute, timedelta(minutes=1), clock),
         engine=engine,

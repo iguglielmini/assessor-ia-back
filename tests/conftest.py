@@ -21,6 +21,7 @@ from .fakes import (
     FakeRateSource,
     FakeReader,
     FakeTelegram,
+    FakeTwilio,
     FixedClock,
     KnowledgeStore,
     MemoryAgentsUnitOfWork,
@@ -51,7 +52,13 @@ PASSWORDS = {
 
 @pytest.fixture
 def settings() -> Settings:
-    return Settings(environment="test", database_url="postgresql+asyncpg://unused/unused", telegram_polling=False)
+    # O endereço público fica fixo: o .env de quem desenvolve pode ter a URL do túnel.
+    return Settings(
+        environment="test",
+        database_url="postgresql+asyncpg://unused/unused",
+        telegram_polling=False,
+        public_api_url="http://localhost:8000",
+    )
 
 
 @pytest.fixture
@@ -128,6 +135,11 @@ def telegram() -> FakeTelegram:
 
 
 @pytest.fixture
+def twilio() -> FakeTwilio:
+    return FakeTwilio()
+
+
+@pytest.fixture
 def container(
     settings: Settings,
     store: MemoryStore,
@@ -142,6 +154,7 @@ def container(
     knowledge_store: KnowledgeStore,
     channels_store: ChannelsStore,
     telegram: FakeTelegram,
+    twilio: FakeTwilio,
 ) -> Container:
     return build_container(
         settings,
@@ -162,6 +175,7 @@ def container(
         reports_reader=MemoryReportsReader(chats, agents_store, ai_store, knowledge_store),
         channels_uow=lambda: MemoryChannelsUnitOfWork(channels_store),
         telegram_api=telegram,
+        twilio_api=twilio,
     )
 
 

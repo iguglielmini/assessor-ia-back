@@ -18,6 +18,7 @@ from .container import Container, build_container
 from .modules.agents.adapters.inbound.http import router as agents_router
 from .modules.ai.adapters.inbound.http import router as ai_router
 from .modules.channels.adapters.inbound.http import router as channels_router
+from .modules.channels.adapters.inbound.http import webhooks as channels_webhooks
 from .modules.conversations.adapters.inbound.http import router as conversations_router
 from .modules.conversations.adapters.inbound.http import settings_router, widget_router
 from .modules.identity.adapters.inbound.http import auth_router, company_router, team_router
@@ -67,6 +68,7 @@ def create_app(container: Container | None = None, settings: Settings | None = N
     app.include_router(knowledge_router.documents_router)
     app.include_router(reports_router.router)
     app.include_router(channels_router.router)
+    app.include_router(channels_webhooks.router)
     widget_router.install_widget_cors(app)
     return app
 

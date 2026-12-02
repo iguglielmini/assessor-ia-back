@@ -29,8 +29,11 @@ from assessoria.modules.channels.application.ports import (
     TelegramRejected,
     TelegramUnavailable,
     TelegramUpdate,
+    TwilioRefused,
+    TwilioRejected,
+    TwilioUnavailable,
 )
-from assessoria.modules.channels.domain.models import ChannelEvent, TelegramConnection
+from assessoria.modules.channels.domain.models import ChannelEvent, TelegramConnection, WhatsappConnection
 from assessoria.modules.conversations.application.ports import AgentInput, AgentReply, InboxQuery
 from assessoria.modules.conversations.domain.models import (
     Channel,
@@ -791,6 +794,9 @@ def brain(model_id: str, request: LlmRequest) -> LlmResult:
         return LlmResult(OCR_TEXT if legible else "", input_tokens=800, output_tokens=30)
     text = _plain(request.messages[-1].text)
     properties = (request.schema or {}).get("properties", {})
+    if "query" in properties:  # consulta de busca: o fake repete a mensagem
+        data = {"query": request.messages[-1].text}
+        return LlmResult(json.dumps(data, ensure_ascii=False), input_tokens=200, output_tokens=20, data=data)
     if "verdict" in properties:  # revisão pelas regras de conduta
         return _review(request)
     if "examples" in properties:  # sugestão de assuntos e perguntas
@@ -1166,9 +1172,11 @@ class MemoryReportsReader:
 class ChannelsStore:
     telegram: dict[str, TelegramConnection] = field(default_factory=dict)
     events: list[ChannelEvent] = field(default_factory=list)
+    whatsapp: dict[str, WhatsappConnection] = field(default_factory=dict)
+    inbound_ids: dict[str, datetime] = field(default_factory=dict)
 
     def copy(self) -> ChannelsStore:
-        return ChannelsStore(dict(self.telegram), list(self.events))
+        return ChannelsStore(dict(self.telegram), list(self.events), dict(self.whatsapp), dict(self.inbound_ids))
 
 
 class _TelegramConnections:
@@ -1186,6 +1194,38 @@ class _TelegramConnections:
 
     async def delete(self, company_id: str) -> None:
         self._d.pop(company_id, None)
+
+
+class _WhatsappConnections:
+    def __init__(self, d: dict[str, WhatsappConnection]) -> None:
+        self._d = d
+
+    async def get(self, company_id: str) -> WhatsappConnection | None:
+        return self._d.get(company_id)
+
+    async def by_webhook_key(self, key: str) -> WhatsappConnection | None:
+        return next((c for c in self._d.values() if c.webhook_key == key), None)
+
+    async def save(self, connection: WhatsappConnection) -> None:
+        self._d[connection.company_id] = connection
+
+    async def delete(self, company_id: str) -> None:
+        self._d.pop(company_id, None)
+
+
+class _InboundIds:
+    def __init__(self, d: dict[str, datetime]) -> None:
+        self._d = d
+
+    async def remember(self, key: str, company_id: str, at: datetime) -> bool:
+        if key in self._d:
+            return False
+        self._d[key] = at
+        return True
+
+    async def forget_before(self, at: datetime) -> None:
+        for key in [k for k, when in self._d.items() if when < at]:
+            del self._d[key]
 
 
 class _ChannelEvents:
@@ -1208,6 +1248,8 @@ class MemoryChannelsUnitOfWork:
     async def __aenter__(self) -> Self:
         self._work = self._store.copy()
         self.telegram = _TelegramConnections(self._work.telegram)
+        self.whatsapp = _WhatsappConnections(self._work.whatsapp)
+        self.inbound_ids = _InboundIds(self._work.inbound_ids)
         self.events = _ChannelEvents(self._work.events)
         return self
 
@@ -1219,6 +1261,7 @@ class MemoryChannelsUnitOfWork:
     async def commit(self) -> None:
         work = self._work.copy()
         self._store.telegram, self._store.events = work.telegram, work.events
+        self._store.whatsapp, self._store.inbound_ids = work.whatsapp, work.inbound_ids
 
 
 GOOD_TOKEN = "123456789:AAH3kExemploDeTokenValido_1234567890"
@@ -1266,3 +1309,36 @@ class FakeTelegram:
         if self.fail_send:
             raise TelegramUnavailable("blocked")
         self.sent.append((chat_id, html))
+
+
+# Valores falsos que não têm o formato real (AC + 32 hexadecimais): o secret scanning do GitHub bloqueia.
+TWILIO_SID = "ACtestSidFalsoParaOsTestes00000000"
+TWILIO_TOKEN = "token-falso-do-twilio-para-testes"
+
+
+class FakeTwilio:
+    """Twilio falso: confere as credenciais e guarda as mensagens enviadas (para, texto, aviso de entrega)."""
+
+    def __init__(self) -> None:
+        self.accounts = {TWILIO_SID: TWILIO_TOKEN}
+        self.sent: list[tuple[str, str, str | None]] = []
+        self.unavailable = False
+        #: Código de erro que o próximo envio recebe (ex.: 63016), como o Twilio responderia.
+        self.refuse: int | None = None
+
+    def _check(self, account_sid: str, auth_token: str) -> None:
+        if self.unavailable:
+            raise TwilioUnavailable("rede")
+        if self.accounts.get(account_sid) != auth_token:
+            raise TwilioRejected("401")
+
+    async def check_account(self, account_sid: str, auth_token: str) -> None:
+        self._check(account_sid, auth_token)
+
+    async def send_whatsapp(
+        self, account_sid: str, auth_token: str, to: str, body: str, status_callback: str | None
+    ) -> None:
+        self._check(account_sid, auth_token)
+        if self.refuse is not None:
+            raise TwilioRefused(self.refuse)
+        self.sent.append((to, body, status_callback))

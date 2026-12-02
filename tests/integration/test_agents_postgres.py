@@ -150,9 +150,10 @@ async def test_atendimento_completo_sem_texto_nos_registros(
         usage = repr((await conn.execute(text("SELECT * FROM llm_usage"))).all())
         runs = repr((await conn.execute(text("SELECT * FROM agent_runs"))).all())
         stages = (await conn.execute(text("SELECT stage, model_id, conversation_id FROM llm_usage"))).all()
-    # A Recepção espia as bases de cada assistente (vetor da pergunta) e decide; Vendas busca nos
-    # documentos dela, responde e a resposta passa pela revisão das regras de conduta.
+    # A pergunta vira consulta de busca; a Recepção espia as bases de cada assistente com ela e
+    # decide; Vendas busca nos documentos dela, responde e a resposta passa pela revisão.
     assert [(s[0], s[1]) for s in stages] == [
+        ("router", "claude-opus-5-5"),
         ("embeddings", "text-embedding-3-small"),
         ("router", "claude-opus-5-5"),
         ("embeddings", "text-embedding-3-small"),

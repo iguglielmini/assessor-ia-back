@@ -49,8 +49,11 @@ reescreve para esta API sem o prefixo, então não há CORS.
 - Pronto (fatia 4, parte 1): `modules/channels` com o Telegram de verdade (token cifrado, leitura por
   `getUpdates` em segundo plano, respostas do bot e da equipe saindo pelo Telegram, eventos sem conteúdo).
   Migração `0006_canais_telegram`.
+- Pronto (fatia 4, parte 2): WhatsApp pelo Sandbox do Twilio (credenciais cifradas, webhook assinado com
+  resposta em segundo plano, envio pela API REST, aviso de entrega, túnel com `make tunnel`). Migração
+  `0007_canais_whatsapp`.
 - Próximos (fatias verticais, cada uma termina com o front ligado sem mock):
-  4. resto de `channels`: WhatsApp pelo Twilio Sandbox (webhook); limite de tentativas no login
+  4. resto: limite de tentativas no login
   5. `privacy`: exportar e anonimizar os dados de um cliente, retenção (decisões jurídicas pendentes)
 - A camada de privacidade (LGPD, abaixo) nasce na fatia 1 e acompanha todas as outras.
 
@@ -98,6 +101,7 @@ make db             # Postgres com pgvector no Docker
 make migrate        # alembic upgrade head
 make seed           # Aurora e pessoas de demonstração
 make dev            # API em http://localhost:8000 (docs em /docs)
+make tunnel         # túnel público (cloudflared) para o webhook do WhatsApp; make tunnel-url mostra a URL
 make test           # pytest com cobertura (falha abaixo de 90%)
 make check          # lint, mypy estrito e todos os testes (o que o CI roda)
 ```

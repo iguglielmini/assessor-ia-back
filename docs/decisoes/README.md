@@ -21,6 +21,7 @@ explica a mudança. Assim dá para entender o histórico.
 | [0010](0010-modelos-padrao-e-catalogo.md) | Catálogo de modelos versionado e modelos padrão das etapas | Aceita |
 | [0011](0011-roteamento-pelo-conteudo-e-regras-de-conduta.md) | Recepção olha o conteúdo das bases; regras de conduta com revisão | Aceita |
 | [0012](0012-telegram-por-leitura-continua.md) | Telegram lido por `getUpdates` dentro da API, não por webhook | Aceita |
+| [0013](0013-whatsapp-por-webhook-com-resposta-em-segundo-plano.md) | WhatsApp pelo Sandbox do Twilio: webhook assinado, resposta em segundo plano, túnel | Aceita |
 
 ## Modelo para uma decisão nova
 
