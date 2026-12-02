@@ -1,4 +1,4 @@
-.PHONY: install dev db migrate seed seed-vazio tunnel tunnel-url test test-all lint format typecheck check
+.PHONY: install dev db migrate seed seed-vazio tunnel tunnel-url test test-unit test-all lint format typecheck check
 
 install:        ## Instala as dependências (inclusive as de desenvolvimento)
 	uv sync
@@ -27,6 +27,9 @@ tunnel-url:     ## A URL https://….trycloudflare.com do túnel, para o PUBLIC_
 test:           ## Testes com cobertura (falha abaixo de 90%)
 	uv run pytest --cov
 
+test-unit:      ## Só os testes unitários, com mínimo de 90% (o portão do PR no CI)
+	uv run pytest tests/unit --cov --cov-fail-under=90
+
 test-all:       ## Inclui a integração com Postgres (precisa de TEST_DATABASE_URL)
 	TEST_DATABASE_URL=$${TEST_DATABASE_URL:-postgresql+asyncpg://assessoria:assessoria@localhost:5432/assessoria_test} uv run pytest --cov
 
@@ -41,4 +44,4 @@ format:
 typecheck:
 	uv run mypy
 
-check: lint typecheck test-all  ## Tudo que o CI roda
+check: lint typecheck test-unit test-all  ## Tudo que o CI roda

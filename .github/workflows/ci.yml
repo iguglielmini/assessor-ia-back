@@ -5,8 +5,30 @@ on:
     branches: [main]
   pull_request:
 
+# Um push novo no mesmo PR cancela a execução anterior.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  check:
+  qualidade:
+    name: Qualidade (lint, formatação e tipos)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - name: Lint (ruff)
+        run: uv run ruff check .
+      - name: Formatação (ruff format)
+        run: uv run ruff format --check .
+      - name: Tipos (mypy estrito)
+        run: uv run mypy
+
+  testes:
+    name: Testes e cobertura (mínimo 90%)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -20,15 +42,27 @@ jobs:
           --health-cmd "pg_isready -U assessoria"
           --health-interval 3s
           --health-retries 20
-    env:
-      TEST_DATABASE_URL: postgresql+asyncpg://assessoria:assessoria@localhost:5432/assessoria_test
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
       - run: uv sync --locked
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
-      - run: uv run mypy
-      - run: uv run pytest --cov --cov-report=xml
+
+      # Portão de qualidade: só os testes unitários precisam cobrir 90% do código. Abaixo disso, o job
+      # falha e o PR não passa.
+      - name: Testes unitários com cobertura mínima de 90%
+        run: uv run pytest tests/unit --cov --cov-fail-under=90 --cov-report=term
+      - name: Resumo da cobertura dos testes unitários
+        if: always()
+        run: |
+          {
+            echo "## Cobertura dos testes unitários (mínimo 90%)"
+            uv run coverage report --format=markdown --skip-covered
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Todos os testes: contrato HTTP e SQL de verdade no Postgres. Também precisam passar e cobrir 90%.
+      - name: Todos os testes (unitários, API e Postgres)
+        env:
+          TEST_DATABASE_URL: postgresql+asyncpg://assessoria:assessoria@localhost:5432/assessoria_test
+        run: uv run pytest --cov --cov-fail-under=90 --cov-report=xml

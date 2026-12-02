@@ -103,6 +103,7 @@ make seed           # Aurora e pessoas de demonstração
 make dev            # API em http://localhost:8000 (docs em /docs)
 make tunnel         # túnel público (cloudflared) para o webhook do WhatsApp; make tunnel-url mostra a URL
 make test           # pytest com cobertura (falha abaixo de 90%)
+make test-unit      # só os unitários, mínimo de 90%: o portão do PR
 make check          # lint, mypy estrito e todos os testes (o que o CI roda)
 ```
 
@@ -111,7 +112,10 @@ tire dele qualquer import da aplicação.
 
 ## Padrões do time
 
-- Cobertura mínima de **90%**; ruff e mypy estrito precisam passar.
+- Cobertura mínima de **90% só com os testes unitários** (`tests/unit`): é o portão do PR no CI. Código novo
+  precisa de teste unitário; teste de API ou de Postgres não conta para esse mínimo. Com todos os testes,
+  o mínimo também é 90%. Ruff e mypy estrito precisam passar.
+- Mudanças entram por PR; o CI (`.github/workflows/ci.yml`) precisa passar nos dois jobs.
 - Testes: casos de uso com fakes em memória (`tests/fakes.py`) em `tests/unit`, contrato HTTP em `tests/api`, SQL real em `tests/integration` (só roda com `TEST_DATABASE_URL`).
 - Textos para o usuário (mensagens de erro, avisos) em português simples, como as telas do front.
 - Antes de implementar uma fatia, apresente um plano curto (tabelas, rotas, portas, testes) e espere aprovação.
