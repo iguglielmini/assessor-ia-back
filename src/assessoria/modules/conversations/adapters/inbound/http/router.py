@@ -7,7 +7,7 @@ from fastapi import APIRouter
 from assessoria.modules.conversations.application.inbox import HandoffRequest, InboxFilter
 from assessoria.modules.identity.adapters.inbound.http.dependencies import ActorDep, ContainerDep
 
-from .schemas import ConversationDetailOut, ConversationSummaryOut, HandoffIn, MessageIn
+from .schemas import AttentionOut, ConversationDetailOut, ConversationSummaryOut, HandoffIn, MessageIn
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -17,6 +17,12 @@ async def list_conversations(
     actor: ActorDep, container: ContainerDep, filter: InboxFilter = InboxFilter.ALL
 ) -> list[ConversationSummaryOut]:
     return [ConversationSummaryOut.of(v) for v in await container.inbox.list_inbox(actor, filter)]
+
+
+@router.get("/attention")
+async def attention(actor: ActorDep, container: ContainerDep) -> AttentionOut:
+    """O que precisa de quem está logado: fila, respostas pendentes e transferências recebidas (sem texto)."""
+    return AttentionOut.of(await container.inbox.attention(actor))
 
 
 @router.get("/{conversation_id}")

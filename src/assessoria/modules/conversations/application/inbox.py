@@ -7,6 +7,10 @@ Quem vê o quê (CLAUDE.md, regra 4, e a tabela de perfis do front):
 Conversa de outra empresa, ou que a pessoa não pode ver, responde 404: não revela que existe.
 Abrir uma conversa com texto gera um registro de auditoria (no máximo um a cada 30 minutos por
 pessoa e conversa, porque a tela atualiza a conversa aberta a cada 5 segundos).
+
+**O que precisa de você** (`attention`, para os avisos do front): a fila, para todos os perfis; e,
+das conversas da própria pessoa, as que aguardam resposta e as que alguém acabou de transferir para
+ela. Só estado e identificação do contato, nunca o texto: o aviso pode aparecer na tela bloqueada.
 """
 
 from __future__ import annotations
@@ -56,6 +60,11 @@ BACK_TO_BOT_FALLBACK = "Opa, voltei por aqui! Vamos lá: no que mais posso te aj
 AUTOMATIC_LABEL = "Mensagem automática"
 
 
+#: Depois de um transbordo direto, o sistema grava a nota e a apresentação de quem recebeu. Se a última
+#: mensagem da conversa é desse momento, ninguém escreveu desde a transferência.
+TRANSFER_SETTLE = timedelta(seconds=1)
+
+
 class InboxFilter(StrEnum):
     ALL = "all"
     QUEUE = "queue"
@@ -93,6 +102,36 @@ class ConversationView:
         if not self.readable:
             return HIDDEN_TEXT
         return self.last_message.text if self.last_message else ""
+
+
+class AttentionKind(StrEnum):
+    #: Na fila da empresa, esperando alguém assumir.
+    QUEUE = "queue"
+    #: Com a pessoa, e a última mensagem é do cliente.
+    AWAITING_REPLY = "awaiting_reply"
+    #: Outra pessoa transferiu para ela, e ninguém escreveu desde então.
+    ASSIGNED = "assigned"
+
+
+_ATTENTION_ORDER = {AttentionKind.QUEUE: 0, AttentionKind.AWAITING_REPLY: 1, AttentionKind.ASSIGNED: 2}
+
+
+@dataclass(frozen=True, slots=True)
+class AttentionItem:
+    view: ConversationView
+    kind: AttentionKind
+    #: Desde quando espera: o transbordo (fila e transferência) ou a última mensagem do cliente.
+    since: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Attention:
+    """Da espera mais antiga para a mais nova: a fila primeiro, depois as que aguardam resposta."""
+
+    items: tuple[AttentionItem, ...]
+
+    def count(self, kind: AttentionKind) -> int:
+        return sum(1 for item in self.items if item.kind is kind)
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +175,18 @@ class InboxService:
         async with self._uow() as uow:
             conversations = await uow.conversations.list(query)
             return await self._views(uow, actor, conversations)
+
+    async def attention(self, actor: Actor) -> Attention:
+        """O que precisa desta pessoa agora. Gerente e administrador também só veem a fila e as deles:
+        o aviso é pessoal, mesmo para quem pode ver todas as conversas."""
+        _require(actor, Permission.CONVERSATIONS_HANDLE)
+        me = actor.user.id
+        async with self._uow() as uow:
+            conversations = await uow.conversations.list(InboxQuery(actor.company.id, queue_or_assignee=me))
+            views = await self._views(uow, actor, conversations)
+        items = [item for view in views if (item := _attention_item(view, me)) is not None]
+        items.sort(key=lambda item: (_ATTENTION_ORDER[item.kind], item.since))
+        return Attention(tuple(items))
 
     async def get(self, actor: Actor, conversation_id: str) -> ConversationDetailView:
         _require(actor, Permission.CONVERSATIONS_HANDLE)
@@ -369,6 +420,28 @@ def _take_over_message(conversation: Conversation, person: PersonRef, at: dateti
         author_user_id=person.id,
         author_name=person.name,
     )
+
+
+def _attention_item(view: ConversationView, me: str) -> AttentionItem | None:
+    conversation, handoff, last = view.conversation, view.handoff, view.last_message
+    if conversation.mode is Mode.QUEUE:
+        # Transbordo para a fila que ninguém assumiu: espera desde ele. Se a conversa voltou para a fila
+        # depois de estar com alguém (acesso desativado), o transbordo é antigo e conta a última mensagem.
+        if handoff is not None and handoff.assigned_to_user_id is None and handoff.taken_at is None:
+            return AttentionItem(view, AttentionKind.QUEUE, handoff.at)
+        return AttentionItem(view, AttentionKind.QUEUE, conversation.last_message_at)
+    if conversation.mode is not Mode.HUMAN or conversation.assignee_id != me or last is None:
+        return None
+    if last.author is Author.CUSTOMER:
+        return AttentionItem(view, AttentionKind.AWAITING_REPLY, last.created_at)
+    if (
+        handoff is not None
+        and handoff.assigned_to_user_id == me
+        and handoff.requested_by_user_id != me
+        and last.created_at - handoff.at < TRANSFER_SETTLE
+    ):
+        return AttentionItem(view, AttentionKind.ASSIGNED, handoff.at)
+    return None
 
 
 def _require(actor: Actor, permission: Permission) -> None:

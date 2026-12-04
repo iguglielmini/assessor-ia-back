@@ -104,6 +104,7 @@ container.py      ──►  todos (é o único que conhece as duas pontas)
 | `PATCH /company` | renomear a empresa (Configurações, `company:manage`) |
 | `GET /chat-settings`, `PUT /chat-settings` | nome do assessor, link da política e a prévia do aviso de privacidade (Configurações) |
 | `GET /conversations?filter=all\|queue\|mine\|bot` | caixa de conversas (resumo) |
+| `GET /conversations/attention` | o que precisa de quem está logado: fila, respostas pendentes e transferências recebidas (avisos, sem texto) |
 | `GET /conversations/{id}` | conversa aberta, com as mensagens |
 | `POST /conversations/{id}/handoff`, `/take-over`, `/return-to-bot`, `/messages` | transbordo manual, assumir, devolver ao bot, responder |
 | `POST /widget/{widgetKey}/sessions` | **público**: o visitante do site começa uma conversa e recebe um token |
@@ -161,6 +162,15 @@ Quem vê o quê:
 | Transferir para outra pessoa | ✓ | |
 | Devolver ao bot | ✓ | só as que assumiu |
 
+- **Avisos de transbordo** (`GET /conversations/attention`, `conversations:handle`). O front consulta a cada 10 s em qualquer tela e mostra o número no menu, no título da aba, um aviso na tela e, se a pessoa ligar, a notificação do sistema e um som (decisão 0014). O aviso é **pessoal**: gerente e administrador também recebem só a fila e as deles, mesmo vendo todas na caixa.
+
+| Tipo (`kind`) | Quem recebe | Quando | `since` |
+|---|---|---|---|
+| `queue` | todos os perfis | conversa na fila | o transbordo, se foi para a fila e ninguém assumiu; se voltou para a fila depois (acesso de quem atendia desativado), a última mensagem |
+| `awaiting_reply` | quem está atendendo | a última mensagem da conversa é do cliente | essa mensagem |
+| `assigned` | quem recebeu | outra pessoa transferiu direto para ela e ninguém escreveu desde então (a última mensagem é da hora do transbordo, menos de 1 s) | o transbordo |
+
+  Ordem: fila (espera mais antiga primeiro), aguardando resposta, transferidas. Cada item leva contato, canal, tipo, `since` e o transbordo (origem, motivo, quem pediu), **sem texto de mensagem e sem a nota**: a nota é texto livre e o aviso pode aparecer na tela bloqueada. Totais em `queue`, `awaitingReply` e `assigned`.
 - Responder exige ter assumido (`409 not_assigned`). Assumir exige que a conversa esteja na fila, e transferir exige que esteja com o bot (`409 invalid_state`).
 - **Mensagens ao cliente na troca de responsável.** Quem assume (ou recebe a conversa no transbordo) se apresenta pelo primeiro nome numa mensagem assinada pela pessoa: "Oi! Aqui é Carlos, da equipe de atendimento...". Ao devolver ao bot, vai uma mensagem automática com o nome do assistente das Configurações do chat: "Opa, Bidu de volta por aqui! Vamos lá: no que mais posso te ajudar?" (sem nome configurado, um texto neutro). As duas saem pelo canal da conversa, depois do commit.
 - Desativar alguém na Equipe devolve para a fila as conversas que estavam com a pessoa, com uma mensagem de sistema. O `TeamService` chama a porta `AssignmentReleaser`, que o `InboxService` implementa. Assim `identity` não importa `conversations`.
@@ -446,6 +456,7 @@ A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 - **Processamento de documentos dentro da API.** Basta com uma réplica; com mais de uma, troque o `InProcessQueue` por um worker com fila (por exemplo, arq com Redis) implementando a mesma porta `ProcessingQueue`.
 - Documentos grandes: o arquivo fica no banco (até 20 MB, cifrado). Se o volume crescer, um `FileVault` em S3/GCS com cifra do lado do servidor substitui sem mexer nas regras.
 - Limite de tentativas no login: o que falta da fatia 4.
+- Avisos fora do sistema (e-mail, WhatsApp ou Telegram da pessoa da equipe) e "lido" por pessoa: hoje o aviso é deduzido do estado da conversa, sem tabela própria (decisão 0014).
 - WhatsApp: o atendimento roda em segundo plano no processo da API (se ela cair no meio, a mensagem fica sem resposta) e a trava por número é em memória. Com mais de uma instância, levar para uma fila com worker (decisão 0013).
 - WhatsApp em produção: número próprio aprovado pela Meta no lugar do Sandbox; mensagens iniciadas pela empresa exigem templates. `uncertain_delivery` (sem confirmação depois de um tempo) ainda não é gerado.
 - Telegram com mais de uma instância da API: o `getUpdates` aceita um leitor por bot; para escalar, trocar para webhook (decisão 0012).

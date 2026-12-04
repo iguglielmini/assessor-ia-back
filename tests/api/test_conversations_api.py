@@ -133,3 +133,30 @@ async def test_desativar_pela_equipe_devolve_para_a_fila(client: httpx.AsyncClie
     rafael = (await client.get("/conversations/c_rafael")).json()
     assert rafael["mode"] == "queue" and rafael["assignee"] is None
     assert rafael["messages"][-1]["text"] == "Voltou para a fila: o acesso de Carlos Nunes foi desativado"
+
+
+# Campos exatos do attentionSchema do front (src/features/conversations/types.ts).
+ATTENTION = {"queue", "awaitingReply", "assigned", "items"}
+ATTENTION_ITEM = {"conversationId", "contactName", "channel", "kind", "since", "handoff"}
+ATTENTION_HANDOFF = {"origin", "reason", "requestedBy"}
+
+
+async def test_avisos_no_formato_do_front_e_sem_texto(client: httpx.AsyncClient, login: Login) -> None:
+    await login("carlos")
+    res = await client.get("/conversations/attention")
+    assert res.status_code == 200
+    body = res.json()
+    assert set(body) == ATTENTION
+    assert (body["queue"], body["awaitingReply"], body["assigned"]) == (1, 0, 0)
+    (item,) = body["items"]
+    assert set(item) == ATTENTION_ITEM and set(item["handoff"]) == ATTENTION_HANDOFF
+    assert (item["conversationId"], item["contactName"], item["kind"]) == ("c_larissa", "Larissa Costa", "queue")
+    assert item["since"].endswith("Z")
+    assert item["handoff"] == {"origin": "auto", "reason": "system_action", "requestedBy": None}
+    # Nem a mensagem nem a nota do transbordo: o aviso pode aparecer com a tela bloqueada.
+    assert "etiqueta" not in res.text and "ferramenta" not in res.text
+
+
+async def test_avisos_exigem_sessao(client: httpx.AsyncClient) -> None:
+    res = await client.get("/conversations/attention")
+    assert res.status_code == 401

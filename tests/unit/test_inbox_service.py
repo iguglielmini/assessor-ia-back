@@ -5,15 +5,17 @@ from __future__ import annotations
 import pytest
 
 from assessoria.container import Container
+from assessoria.modules.conversations.application.common import new_message
 from assessoria.modules.conversations.application.inbox import (
     BACK_TO_BOT_FALLBACK,
     BACK_TO_BOT_TEXT,
     HIDDEN_TEXT,
     TAKE_OVER_TEXT,
+    AttentionKind,
     HandoffRequest,
     InboxFilter,
 )
-from assessoria.modules.conversations.domain.models import HandoffOrigin, HandoffReason, Mode
+from assessoria.modules.conversations.domain.models import Author, HandoffOrigin, HandoffReason, Mode
 from assessoria.modules.identity.application.team import MemberPatch
 from assessoria.modules.identity.domain.models import Actor, Company
 from assessoria.shared.domain.errors import Conflict, Forbidden, InvalidInput, NotFound
@@ -281,3 +283,90 @@ async def test_devolver_sem_nome_do_assistente_usa_texto_neutro(
     await container.inbox.take_over(carlos, "c_larissa")
     await container.inbox.return_to_bot(carlos, "c_larissa")
     assert sender.sent[-1] == ("c_larissa", BACK_TO_BOT_FALLBACK)
+
+
+# ---------- o que precisa de você (avisos) ----------
+
+
+def kinds(attention: object) -> list[tuple[str, AttentionKind]]:
+    return [(i.view.conversation.id, i.kind) for i in attention.items]  # type: ignore[attr-defined]
+
+
+def customer_writes(chats: ConversationStore, clock: FixedClock, conversation_id: str, text: str) -> None:
+    conversation = chats.conversations[conversation_id]
+    message = new_message(conversation, Author.CUSTOMER, text, clock.now())
+    chats.messages[message.id] = message
+    chats.conversations[conversation_id] = conversation.with_changes(last_message_at=message.created_at)
+
+
+async def test_fila_avisa_todos_os_perfis_desde_o_transbordo(
+    container: Container, store: MemoryStore, chats: ConversationStore
+) -> None:
+    for who in ("u_italo", "u_marina", "u_carlos"):
+        attention = await container.inbox.attention(actor(store, who))
+        assert kinds(attention) == [("c_larissa", AttentionKind.QUEUE)]
+        assert attention.items[0].since == chats.handoffs["h_larissa"].at
+        assert attention.count(AttentionKind.QUEUE) == 1
+
+
+async def test_aviso_e_pessoal_mesmo_para_quem_ve_todas(
+    container: Container, store: MemoryStore, chats: ConversationStore, clock: FixedClock
+) -> None:
+    clock.advance(minutes=1)
+    customer_writes(chats, clock, "c_rafael", "Ainda não chegou a etiqueta.")
+    carlos = await container.inbox.attention(actor(store, "u_carlos"))
+    assert kinds(carlos) == [("c_larissa", AttentionKind.QUEUE), ("c_rafael", AttentionKind.AWAITING_REPLY)]
+    assert carlos.items[1].since == clock.now()
+    # A gerente vê a conversa do Carlos na caixa, mas o aviso de resposta é só dele.
+    assert kinds(await container.inbox.attention(actor(store, "u_marina"))) == [("c_larissa", AttentionKind.QUEUE)]
+
+    await container.inbox.send_message(actor(store, "u_carlos"), "c_rafael", "Reenviei agora.")
+    assert kinds(await container.inbox.attention(actor(store, "u_carlos"))) == [("c_larissa", AttentionKind.QUEUE)]
+
+
+async def test_transferencia_direta_avisa_quem_recebeu_ate_alguem_escrever(
+    container: Container, store: MemoryStore, chats: ConversationStore, clock: FixedClock
+) -> None:
+    request = HandoffRequest(HandoffReason.NEGOTIATION, "u_carlos", notify_customer=True, note="Cliente VIP")
+    await container.inbox.handoff(actor(store, "u_marina"), "c_joao", request)
+    carlos = await container.inbox.attention(actor(store, "u_carlos"))
+    assert ("c_joao", AttentionKind.ASSIGNED) in kinds(carlos)
+    assigned = next(i for i in carlos.items if i.kind is AttentionKind.ASSIGNED)
+    assert assigned.view.handoff is not None and assigned.view.handoff.requested_by_name == "Marina Souza"
+    # A ordem: fila primeiro, transferências por último.
+    assert kinds(carlos)[-1] == ("c_joao", AttentionKind.ASSIGNED)
+    # Quem transferiu não recebe aviso.
+    assert ("c_joao", AttentionKind.ASSIGNED) not in kinds(await container.inbox.attention(actor(store, "u_marina")))
+
+    clock.advance(minutes=2)
+    customer_writes(chats, clock, "c_joao", "Oi?")
+    assert ("c_joao", AttentionKind.AWAITING_REPLY) in kinds(await container.inbox.attention(actor(store, "u_carlos")))
+    await container.inbox.send_message(actor(store, "u_carlos"), "c_joao", "Oi, João!")
+    assert all(cid != "c_joao" for cid, _ in kinds(await container.inbox.attention(actor(store, "u_carlos"))))
+
+
+async def test_assumir_para_si_nao_gera_aviso(container: Container, store: MemoryStore) -> None:
+    marina = actor(store, "u_marina")
+    await container.inbox.handoff(marina, "c_joao", HandoffRequest(HandoffReason.OTHER, "me", False))
+    await container.inbox.take_over(marina, "c_larissa")
+    assert kinds(await container.inbox.attention(marina)) == []
+
+
+async def test_volta_para_a_fila_conta_a_espera_da_ultima_mensagem(
+    container: Container, store: MemoryStore, chats: ConversationStore, clock: FixedClock
+) -> None:
+    marina = actor(store, "u_marina")
+    clock.advance(minutes=5)
+    await container.team.update_member(marina, "u_carlos", MemberPatch(active=False))
+    attention = await container.inbox.attention(marina)
+    rafael = next(i for i in attention.items if i.view.conversation.id == "c_rafael")
+    assert rafael.kind is AttentionKind.QUEUE
+    # O transbordo do Rafael é de 40 minutos atrás, mas ele voltou para a fila agora.
+    assert rafael.since == chats.conversations["c_rafael"].last_message_at
+
+
+async def test_aviso_exige_permissao_de_atender(container: Container, store: MemoryStore) -> None:
+    italo = actor(store, "u_italo")
+    no_permission = Actor(italo.user, italo.company, frozenset())
+    with pytest.raises(Forbidden):
+        await container.inbox.attention(no_permission)

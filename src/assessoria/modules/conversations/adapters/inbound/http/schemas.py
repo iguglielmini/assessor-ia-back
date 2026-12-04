@@ -7,7 +7,13 @@ from typing import Literal
 
 from pydantic import Field
 
-from assessoria.modules.conversations.application.inbox import ConversationDetailView, ConversationView
+from assessoria.modules.conversations.application.inbox import (
+    Attention,
+    AttentionItem,
+    AttentionKind,
+    ConversationDetailView,
+    ConversationView,
+)
 from assessoria.modules.conversations.domain.models import (
     MAX_MESSAGE_LENGTH,
     MAX_NOTE_LENGTH,
@@ -96,6 +102,58 @@ class ConversationDetailOut(ConversationSummaryOut):
             **summary.model_dump(),
             contact_handle=d.summary.contact.masked_handle,
             messages=[MessageOut.of(m) for m in d.messages],
+        )
+
+
+class AttentionHandoffOut(CamelModel):
+    """Sem a nota: é texto livre e pode ter dado pessoal, e o aviso aparece fora da tela de conversas."""
+
+    origin: HandoffOrigin
+    reason: HandoffReason
+    requested_by: str | None
+
+
+class AttentionItemOut(CamelModel):
+    """Um aviso. Nunca leva texto de mensagem (pode aparecer na notificação do sistema, com a tela bloqueada)."""
+
+    conversation_id: str
+    contact_name: str
+    channel: Channel
+    kind: AttentionKind
+    since: UtcDatetime
+    handoff: AttentionHandoffOut | None
+
+    @classmethod
+    def of(cls, item: AttentionItem) -> AttentionItemOut:
+        h = item.view.handoff
+        return cls(
+            conversation_id=item.view.conversation.id,
+            contact_name=item.view.contact.name,
+            channel=item.view.conversation.channel,
+            kind=item.kind,
+            since=item.since,
+            handoff=AttentionHandoffOut(origin=h.origin, reason=h.reason, requested_by=h.requested_by_name)
+            if h
+            else None,
+        )
+
+
+class AttentionOut(CamelModel):
+    #: Na fila da empresa.
+    queue: int
+    #: Conversas da pessoa em que a última mensagem é do cliente.
+    awaiting_reply: int
+    #: Transferidas para a pessoa por outra, sem nenhuma mensagem desde então.
+    assigned: int
+    items: list[AttentionItemOut]
+
+    @classmethod
+    def of(cls, attention: Attention) -> AttentionOut:
+        return cls(
+            queue=attention.count(AttentionKind.QUEUE),
+            awaiting_reply=attention.count(AttentionKind.AWAITING_REPLY),
+            assigned=attention.count(AttentionKind.ASSIGNED),
+            items=[AttentionItemOut.of(item) for item in attention.items],
         )
 
 

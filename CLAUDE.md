@@ -52,6 +52,9 @@ reescreve para esta API sem o prefixo, então não há CORS.
 - Pronto (fatia 4, parte 2): WhatsApp pelo Sandbox do Twilio (credenciais cifradas, webhook assinado com
   resposta em segundo plano, envio pela API REST, aviso de entrega, túnel com `make tunnel`). Migração
   `0007_canais_whatsapp`.
+- Pronto: avisos de transbordo (`GET /conversations/attention`: fila, aguardando resposta, transferida
+  para você, sem texto), com número no menu, aviso na tela e notificação do navegador no front. Sem
+  migração (decisão 0014).
 - Próximos (fatias verticais, cada uma termina com o front ligado sem mock):
   4. resto: limite de tentativas no login
   5. `privacy`: exportar e anonimizar os dados de um cliente, retenção (decisões jurídicas pendentes)
