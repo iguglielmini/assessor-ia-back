@@ -1,0 +1,32 @@
+# Dependabot: abre PRs de atualização toda semana. Cada PR passa pelo mesmo CI de qualquer mudança.
+# Alertas de segurança (fora da agenda semanal) são ligados em Settings → Code security.
+version: 2
+updates:
+  # Dependências Python (pyproject.toml + uv.lock).
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    # Espera 7 dias depois de uma versão sair antes de propor: dá tempo de a comunidade achar uma
+    # versão quebrada ou maliciosa e ela ser retirada do PyPI. Atualizações de segurança não esperam.
+    cooldown:
+      default-days: 7
+    # Minor e patch juntos num PR só (menos ruído); major continua em PR próprio, para ler as notas.
+    groups:
+      python-minor-e-patch:
+        update-types: [minor, patch]
+
+  # Actions do workflow. Elas estão fixadas por SHA: o Dependabot atualiza o SHA e o comentário da versão.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  # Imagens base do Dockerfile (python e uv).
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

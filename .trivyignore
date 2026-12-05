@@ -1,0 +1,15 @@
+# Exceções do Trivy no scan da imagem Docker (job `docker` do CI).
+#
+# Só entra aqui CVE que não dá para corrigir agora. Toda linha precisa de um comentário logo acima
+# com o motivo e a data de revisão, e da mesma data em `exp:`: a partir dela o Trivy volta a
+# considerar a CVE e o job falha até alguém rever (atualizar a imagem base ou o pacote, renovar a
+# data com um motivo novo, ou apagar a linha).
+#
+# Formato:
+#
+#   # <motivo> (revisar em AAAA-MM-DD)
+#   <CVE-ID> exp:AAAA-MM-DD
+#
+# Exemplo (comentado):
+# # libfoo do Debian; só afeta o parser de XML, que a API não usa. Sem correção no bookworm. (revisar em 2027-03-31)
+# CVE-2026-00000 exp:2027-03-31

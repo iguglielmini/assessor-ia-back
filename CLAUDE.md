@@ -147,6 +147,7 @@ make test           # pytest com cobertura (falha abaixo de 90%)
 make test-unit      # só os unitários, mínimo de 90%: o portão do PR
 make check          # lint, mypy estrito e todos os testes (o que o CI roda)
 make eval           # memória da conversa e intenções pelo atendimento inteiro; falha se algum caso piorar (job próprio no CI)
+make audit          # vulnerabilidades nas dependências do uv.lock (pip-audit, o mesmo do job `dependencias`)
 make fuzz           # Schemathesis contra uma API descartável (porta 8001), autenticado; falha em qualquer 500 (fora do CI)
 ```
 
@@ -163,8 +164,13 @@ entra na linha de base à mão, com o motivo.
 - Cobertura mínima de **90% só com os testes unitários** (`tests/unit`): é o portão do PR no CI. Código novo
   precisa de teste unitário; teste de API ou de Postgres não conta para esse mínimo. Com todos os testes,
   o mínimo também é 90%. Ruff e mypy estrito precisam passar.
-- Mudanças entram por PR; o CI (`.github/workflows/ci.yml`) precisa passar em todos os jobs (qualidade, imagem Docker,
-  testes e cobertura, e memória da conversa com o `make eval`).
+- Mudanças entram por PR; o CI (`.github/workflows/ci.yml`) precisa passar em todos os jobs (qualidade, dependências
+  com pip-audit, imagem Docker com scan do Trivy, testes e cobertura, e memória da conversa com o `make eval`).
+- **Nunca adicione ou atualize uma action sem o SHA completo do commit**, com a versão em comentário
+  (`uses: dono/action@<sha40> # vX.Y.Z`), inclusive as oficiais. SHA tirado da tag oficial (tag anotada resolvida até o
+  commit), nunca inventado ou copiado. `permissions` mínimas: `contents: read` no topo, o resto só no job que precisa.
+- Vulnerabilidade apontada pelo pip-audit ou pelo Trivy se corrige atualizando. Exceção só no `.pip-audit-ignore` ou no
+  `.trivyignore`, **com motivo e data de revisão**; nunca desligue o passo nem afrouxe a severidade para passar.
 - Testes: casos de uso com fakes em memória (`tests/fakes.py`) em `tests/unit`, contrato HTTP em `tests/api`, SQL real em `tests/integration` (só roda com `TEST_DATABASE_URL`).
 - Textos para o usuário (mensagens de erro, avisos) em português simples, como as telas do front.
 - Antes de implementar uma fatia, apresente um plano curto (tabelas, rotas, portas, testes) e espere aprovação.

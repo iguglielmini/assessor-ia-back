@@ -1,0 +1,13 @@
+# Exceções do pip-audit (job `dependencias` do CI e `make audit`).
+#
+# Só entra aqui vulnerabilidade que não dá para corrigir agora, com motivo. Formato, uma por linha:
+#
+#   <ID> <AAAA-MM-DD> <motivo>
+#
+# - ID: o identificador que o pip-audit mostra (PYSEC-…, GHSA-… ou CVE-…).
+# - AAAA-MM-DD: data de revisão. A partir do dia seguinte, a exceção vence e o job falha até alguém
+#   rever: atualizar o pacote, renovar a data com um motivo novo, ou apagar a linha.
+# - motivo: por que não afeta a gente ou por que não dá para atualizar ainda (texto livre).
+#
+# Exemplo (comentado):
+# PYSEC-2026-0000 2027-03-31 Só afeta o modo X, que não usamos; correção pede Python 3.14.

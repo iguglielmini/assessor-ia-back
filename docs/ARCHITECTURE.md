@@ -831,6 +831,69 @@ docker compose --profile fuzz stop api-fuzz   # ao terminar
 Resultado esperado: "all tested parameters do not appear to be injectable". Os relatórios ficam em
 `.fuzz/sqlmap` (fora do git). `--risk=3` só com a `api-fuzz`, e sabendo que o banco vai ficar sujo.
 
+## Segurança na pipeline
+
+O CI (`.github/workflows/ci.yml`) roda em todo PR, em todo push na main e **toda segunda às 9h17 UTC**
+(6h17 em Fortaleza). A execução semanal existe porque uma CVE pode ser publicada numa dependência que
+não mudou: sem ela, o problema só aparece no próximo PR.
+
+Ordem dos jobs, do erro mais barato para o mais caro:
+
+```text
+qualidade ─┬─> docker (build → Trivy → /health) ──> testes
+           └─> memoria
+dependencias (pip-audit, sozinho, em paralelo a tudo)
+```
+
+### O que cada camada confere
+
+| Camada | Onde | Confere | Falha quando |
+|---|---|---|---|
+| **Dependabot** | `.github/dependabot.yml` | toda semana: pacotes Python (`uv.lock`), actions do workflow e imagens base do `Dockerfile`; abre até 5 PRs por tipo | não falha; abre PR. Python espera **7 dias** depois de uma versão sair (versão maliciosa costuma ser retirada antes disso), e minor e patch vêm juntos num PR só |
+| **pip-audit** | job `dependencias`, `make audit` (`scripts/auditar_dependencias.sh`) | tudo que está travado no `uv.lock`, inclusive os grupos de desenvolvimento, contra a base de vulnerabilidades do PyPI | existe vulnerabilidade **com versão corrigida**. Sem correção, avisa e segue |
+| **Trivy** | job `docker`, depois do build e antes do `/health` | a imagem pronta: pacotes do Debian, o `.venv` da aplicação, o que vem na imagem base (inclusive as bibliotecas embutidas no pip) e segredos esquecidos em arquivo | **CRITICAL ou HIGH com versão corrigida**, ou um segredo. Um segundo passo gera o mesmo relatório em SARIF para a aba Security, sem bloquear |
+
+As duas ferramentas se completam: o pip-audit olha o que **declaramos** (`uv.lock`, antes do build); o
+Trivy olha o que **foi parar na imagem**, inclusive o que ninguém declarou (sistema operacional, pip
+da imagem base).
+
+### Quando um job de segurança falha
+
+1. **Leia a tabela** (resumo do job ou log): pacote, versão instalada, versão corrigida.
+2. **Atualize, que é quase sempre o certo:**
+   - pacote Python: `uv lock --upgrade-package <nome>`, rode `make check`, abra o PR. Se o
+     Dependabot já abriu, revise e aprove o dele;
+   - pacote do Debian ou da imagem base: veja se já saiu imagem nova (o Dependabot propõe as tags);
+     se não, atualize os pacotes do sistema no estágio final do `Dockerfile`;
+   - action: aceite o PR do Dependabot, que troca o SHA e o comentário da versão juntos.
+3. **Não dá para atualizar agora?** Registre uma exceção justificada, com data:
+   - pip-audit: uma linha `<ID> <AAAA-MM-DD> <motivo>` no `.pip-audit-ignore`;
+   - Trivy: comentário com motivo e data, e `<CVE> exp:AAAA-MM-DD`, no `.trivyignore`.
+   A exceção **vence na data**: o job volta a falhar até alguém rever. Exceção sem motivo ou sem
+   data não passa no review. **Nunca** silencie desligando o passo, baixando a severidade ou tirando o
+   `ignore-unfixed`.
+4. Código da aplicação mudado só para o scan passar precisa ser combinado antes.
+
+### Por que as actions ficam fixadas por SHA
+
+`uses: dono/action@v1` aponta para uma **tag**, e tag é móvel: quem controla o repositório (ou quem
+roubou o acesso) pode apontá-la para outro código, que roda no nosso CI com o nosso token. Foi o que
+aconteceu com a `aquasecurity/trivy-action` em março de 2026: 76 das 77 tags foram reescritas para um
+código que roubava segredos dos runners
+([GHSA-69fq-xp46-6x23](https://github.com/aquasecurity/trivy-action/security/advisories/GHSA-69fq-xp46-6x23)).
+Um SHA de commit não muda: é o conteúdo exato que foi revisado.
+
+- **Regra:** toda action entra com o SHA completo de 40 caracteres e a versão em comentário
+  (`uses: actions/checkout@<sha> # v6.1.0`), inclusive as oficiais (`actions/*`, `github/*`).
+- Para achar o SHA: `gh api repos/<dono>/<repo>/git/ref/tags/<tag>`. Se o tipo for `tag` (tag
+  anotada), resolva com `gh api repos/<dono>/<repo>/git/tags/<sha>` até chegar no `commit`. Nunca copie
+  SHA de blog ou de outro projeto.
+- O Dependabot entende o comentário e atualiza SHA e versão no mesmo PR.
+- Também por isso: `permissions: contents: read` no topo (o token não escreve nada), e só o job
+  `docker` ganha `security-events: write` para mandar o SARIF; o checkout não deixa o token salvo
+  no disco (`persist-credentials: false`); e o Trivy roda numa versão explícita (`version:`), para
+  uma atualização da action não trocar o binário sem revisão.
+
 ## Próximos módulos e suas portas
 
 | Módulo | Portas previstas | Adaptadores |
@@ -888,6 +951,10 @@ A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 - Mensagens de validação do Pydantic (`details`) ainda em inglês; o `message` principal já é em português.
 - **Usuários do banco em produção** (seção "Segurança"): criar `assessoria_migrator` e `assessoria_app` com segredos do cofre, migrações num passo próprio do deploy, `statement_timeout` e TLS. Hoje só o ambiente local usa os dois usuários.
 - `make fuzz` fora do CI: entra num job próprio (agendado ou manual) quando o tempo de execução estiver estável.
+- **Scan da imagem vermelho desde que entrou (2026-12-05).** A imagem base `python:3.13-slim-bookworm` traz
+  CVEs HIGH com correção no Debian (libpam, zlib, zstd) e bibliotecas velhas embutidas no pip do sistema
+  (urllib3, msgpack, setuptools), que a aplicação não usa. Também há falso positivo de segredo nos
+  comentários do SDK da Anthropic. Decidir a correção (seção "Segurança na pipeline").
 - Langfuse em produção: trocar todos os segredos do compose (`LANGFUSE_SALT`, `LANGFUSE_ENCRYPTION_KEY`, `LANGFUSE_NEXTAUTH_SECRET`, senhas do Postgres, ClickHouse, Redis e MinIO, login inicial), HTTPS na frente da tela e retenção dos dados no Langfuse (decisão 0015).
 - Admin global da plataforma: hoje o administrador pertence à empresa (MVP com um painel por empresa).
 - **Etapas próprias para revisão e junta.** Hoje as duas usam o modelo da etapa Assistentes (decisão 0016). Se um cliente precisar, por exemplo, de Assistentes no modelo pequeno e revisão num modelo melhor, criar as etapas `review` e `compose` (catálogo, `DEFAULT_STAGES` com o mesmo modelo dos Assistentes, `CallContext.stage` nas chamadas, cards na tela de IA).
