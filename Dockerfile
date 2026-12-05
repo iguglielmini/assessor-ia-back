@@ -9,7 +9,7 @@ COPY migrations ./migrations
 COPY alembic.ini README.md ./
 RUN uv sync --locked --no-dev
 
-FROM python:3.13-slim-bookworm
+FROM python:3.15-slim-bookworm
 WORKDIR /app
 RUN useradd --create-home --uid 1000 app
 COPY --from=build --chown=app:app /app /app
