@@ -1,0 +1,47 @@
+# Configuração do "make fuzz" (scripts/fuzz.sh). Detalhes em docs/ARCHITECTURE.md, seção "Segurança".
+
+# Os mesmos payloads do tests/security/test_sql_injection.py, sorteados em qualquer texto.
+[dictionaries.sqli]
+values = [
+  "' OR '1'='1",
+  "'; DROP TABLE users; --",
+  "\" OR 1=1 --",
+  "1; SELECT pg_sleep(5)",
+  "1' AND (SELECT 1 FROM pg_sleep(5)) IS NOT NULL --",
+  "' UNION SELECT NULL --",
+  "' UNION SELECT id, password_hash FROM users --",
+  "%' --",
+  "_%\\'",
+  "$$; DROP TABLE companies; $$",
+]
+
+[generation.dictionaries]
+string = { dictionary = "sqli", probability = 0.15 }
+
+# Ids que existem (lidos da própria API antes do fuzz), para passar do 404 e chegar à regra da rota.
+# Metade das vezes vai um id real; na outra metade, um gerado ao acaso.
+[dictionaries.widgets]
+values = ["wk_aurora_demo"]
+
+[dictionaries.conversations]
+from-operation = "GET /conversations"
+pointer = "/*/id"
+
+[dictionaries.members]
+from-operation = "GET /team/members"
+pointer = "/*/id"
+
+[dictionaries.documents]
+from-operation = "GET /documents"
+pointer = "/*/id"
+
+[dictionaries.specialists]
+from-operation = "GET /agents"
+pointer = "/specialists/*/id"
+
+[parameters]
+"path.widget_key" = { dictionary = "widgets", probability = 0.5 }
+"path.conversation_id" = { dictionary = "conversations", probability = 0.5 }
+"path.member_id" = { dictionary = "members", probability = 0.5 }
+"path.document_id" = { dictionary = "documents", probability = 0.5 }
+"path.specialist_id" = { dictionary = "specialists", probability = 0.5 }

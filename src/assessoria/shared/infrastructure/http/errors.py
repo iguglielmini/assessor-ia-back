@@ -7,6 +7,7 @@ import logging
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import StatementError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from assessoria.shared.domain.errors import (
@@ -20,6 +21,7 @@ from assessoria.shared.domain.errors import (
     TooLarge,
     UnsupportedMedia,
 )
+from assessoria.shared.infrastructure.http.schemas import UNSTORABLE_TEXT
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +44,33 @@ def _status_for(error: DomainError) -> int:
     return 400
 
 
+#: SQLSTATE do Postgres para texto que não cabe na codificação (o caractere nulo, por exemplo).
+_UNSTORABLE_SQLSTATES = {"22021", "22P05"}
+
+
+def _unstorable_text(exc: BaseException) -> bool:
+    """Se a causa, em qualquer ponto da cadeia, é texto que o banco ou o UTF-8 não aceitam."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, UnicodeEncodeError):
+            return True
+        if getattr(current, "sqlstate", None) in _UNSTORABLE_SQLSTATES:
+            return True
+        # O SQLAlchemy guarda o erro do driver em `orig`; o resto da cadeia, em __cause__/__context__.
+        current = getattr(current, "orig", None) or current.__cause__ or current.__context__
+    return False
+
+
 def _body(code: str, message: str, details: object = None) -> dict[str, object]:
     body: dict[str, object] = {"code": code, "message": message}
     if details is not None:
         body["details"] = details
     return body
+
+
+_INVALID_TEXT = _body("invalid_text", UNSTORABLE_TEXT)
 
 
 def install_error_handlers(app: FastAPI, session_cookie: str | None = None) -> None:
@@ -74,3 +98,12 @@ def install_error_handlers(app: FastAPI, session_cookie: str | None = None) -> N
         # O detalhe vai para o log, nunca para quem chamou.
         logger.exception("erro inesperado", exc_info=exc)
         return JSONResponse(_body("internal_error", "Erro no servidor. Tente de novo em instantes."), status_code=500)
+
+    # Rede de segurança para o que não passa pelos schemas (endereço, query, formulário de envio): o
+    # caractere nulo ou o surrogate solto chegam ao banco ou à cifra. É entrada ruim, não erro nosso.
+    @app.exception_handler(StatementError)
+    @app.exception_handler(UnicodeEncodeError)
+    async def unstorable(request: Request, exc: Exception) -> JSONResponse:
+        if _unstorable_text(exc):
+            return JSONResponse(_INVALID_TEXT, status_code=422)
+        return await unexpected(request, exc)

@@ -39,7 +39,8 @@ def _alembic(*args: str) -> None:
     subprocess.run(  # noqa: S603 - comando fixo, sem entrada externa
         ["alembic", *args],  # noqa: S607
         check=True,
-        env={**os.environ, "DATABASE_URL": URL or ""},
+        # As duas: um MIGRATION_DATABASE_URL no .env levaria o downgrade para o banco de desenvolvimento.
+        env={**os.environ, "DATABASE_URL": URL or "", "MIGRATION_DATABASE_URL": URL or ""},
         capture_output=True,
     )
 

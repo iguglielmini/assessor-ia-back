@@ -34,7 +34,7 @@ src/assessoria/
 │   ├── domain/              # erros, perfis e permissões, Clock, TokenGenerator, ids, privacidade, LanguageModel
 │   └── infrastructure/
 │       ├── db.py            # engine, Base, UtcDateTime
-│       ├── http/            # erros, CamelModel, limite de requisições
+│       ├── http/            # erros, CamelModel, guarda do endereço, limite de requisições
 │       └── privacy/         # redator, cifra, índice cego, auditoria (SQL) e filtro de logs
 ├── modules/
 │   ├── identity/            # sessão (auth) e equipe
@@ -619,6 +619,126 @@ anonimizar os dados de um cliente (direitos do titular) vão para um `modules/pr
 - **Auditoria:** abrir uma conversa com texto registra quem, quando e qual contato, **no máximo uma vez a cada 30 minutos** por pessoa e conversa, porque a tela atualiza a conversa aberta a cada 5 segundos. Abrir uma conversa da fila, que vem sem texto, não registra.
 - **Aviso de privacidade:** na primeira mensagem de cada contato, o assistente envia "Oi! Sou o Bidu, o seu assessor IA. Suas mensagens ficam guardadas para a gente te atender. Saiba mais em {link}." O nome e o link vêm de `chat_settings`, e o envio fica registrado em `contacts.privacy_notice_sent_at`. **O texto está pendente de validação jurídica.**
 
+## Segurança: SQL injection e o banco
+
+**Por que hoje não há injeção:** toda consulta passa pelo SQLAlchemy com parâmetros (`select()`,
+`insert()`, `update()` e `text()` só com `:parâmetro`). Nenhum código da aplicação monta SQL com
+f-string ou concatenação. **Regra:** nunca junte entrada do usuário (corpo, endereço, query,
+formulário, nome de arquivo) ao texto de uma consulta. O único `text(f"...")` com nome de tabela
+fica nos testes e usa o catálogo do próprio Postgres.
+
+Barreiras na entrada (texto que o Postgres não guarda vira **422**, nunca 500):
+
+| Onde | Faz |
+|---|---|
+| `CamelModel` (`shared/infrastructure/http/schemas.py`) | recusa o caractere nulo (`\u0000`) e o surrogate solto (`\ud800`) em qualquer texto do corpo JSON, inclusive dentro de listas e objetos: `validation_error`, com o campo |
+| `UnstorableUrlGuard` (`shared/infrastructure/http/guard.py`) | middleware mais externo: caractere nulo no caminho ou na query responde `invalid_text` antes de qualquer rota ou middleware (o CORS do widget consulta o banco com a chave do endereço antes da rota) |
+| tratador de erros (`errors.py`) | rede para o resto (formulário de envio, nome de arquivo): erro de codificação do banco (SQLSTATE `22021`, `22P05`) ou do UTF-8 vira `invalid_text`; qualquer outro erro de banco continua 500 |
+| `make_engine` | `hide_parameters=True`: a exceção do SQLAlchemy, e o log dela, não leva os valores da consulta (texto do cliente, dado pessoal) |
+
+### Testes (`tests/security/test_sql_injection.py`, roda no `make check` e no CI)
+
+Contra o Postgres de teste, com a API usando o **usuário de aplicação** (abaixo), autenticada como
+admin. Payloads: `' OR '1'='1`, `'; DROP TABLE users; --`, `" OR 1=1 --`, `1; SELECT pg_sleep(5)`,
+`pg_sleep` dentro de subconsulta, `' UNION SELECT NULL --`, `UNION` lendo `password_hash`, `%' --`,
+curinga e barra do `LIKE`, `$$` (aspas do Postgres), caractere nulo, surrogate solto, texto invertido
+e de largura zero, e unicode fora do plano básico.
+
+- **Texto livre** (nome da empresa, pessoa da equipe, nome do assessor, regras de conduta,
+  `alwaysHuman`, assistente, mensagem da equipe, nota do transbordo, nome e mensagem do widget,
+  base de conhecimento, título de documento e nome de arquivo enviado): é gravado e devolvido
+  **igual, byte a byte**; o que o banco não guarda dá 422.
+- **Ids** (todas as rotas com id no endereço, e os ids que vão no corpo: `assignTo`, `baseIds`,
+  `baseId`, `modelId`): 404 ou 422.
+- **Buscas e filtros** (`baseId`, `period`, `filter`, `limit`, `after`), simulador, sugestão e login: nunca 500.
+- Em todos: **nunca 500**; a lista de tabelas e as contagens de linhas iguais antes e depois (só
+  mudam as tabelas que a própria rota grava, e `companies` continua com 1 linha); **nenhuma resposta
+  passa de 2 s** (pega o `pg_sleep`).
+- O usuário da API **não consegue** `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `TRUNCATE`,
+  `UPDATE` ou `DELETE` na auditoria, mexer em `alembic_version`, criar extensão nem se dar papel.
+
+### `make fuzz` (Schemathesis, fora do CI por enquanto)
+
+`scripts/fuzz.sh` recria o banco **`assessoria_fuzz`**, sobe o serviço `api-fuzz` do compose
+(porta **8001**, seed da Aurora, **sem `.env` e sem nenhuma chave**: nada chama modelo pago,
+Telegram ou Twilio, e o banco de desenvolvimento fica intocado), entra como admin e roda o
+Schemathesis 4 a partir do `/openapi.json` com a checagem `not_a_server_error`: **qualquer 500
+falha**. Ficam de fora o logout e a troca de senha (encerrariam a sessão do fuzz) e as rotas que
+validam credencial em serviço de fora (chave de IA, Telegram, WhatsApp, teste de canal).
+
+- `FUZZ_MAX_EXAMPLES` (padrão 30 por rota), `FUZZ_SEED` (repete uma execução), `FUZZ_KEEP=1`
+  (deixa a API de pé no fim, para o sqlmap). Relatório JUnit em `.fuzz/`.
+- Os 500 aparecem com o traceback em `docker compose logs api-fuzz`.
+
+### Usuários do banco
+
+| Usuário | Usado por | Pode | Não pode |
+|---|---|---|---|
+| `assessoria` (superusuário da imagem) | só para criar os outros, o banco e a extensão `vector` (não é *trusted*) | tudo | ser usado pela API ou pelas migrações |
+| `assessoria_migrator` | o Alembic (`MIGRATION_DATABASE_URL`) | dono das tabelas: `CREATE`, `ALTER`, `DROP` no esquema `public` | superusuário, criar banco ou papel |
+| `assessoria_app` | a API (`DATABASE_URL`) | `SELECT`, `INSERT`, `UPDATE`, `DELETE` nas linhas; usar as sequências | `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `REFERENCES`, `TRIGGER`; `UPDATE` e `DELETE` em `audit_events`; gravar em `alembic_version` |
+
+Os scripts ficam em `docker/postgres/`: `01-papeis-dev.sql` cria os dois papéis com **senhas de
+desenvolvimento** e `02-permissoes.sql` (sem segredo, idempotente, roda em cada banco) cria a
+extensão, passa a posse das tabelas e da função da auditoria para `assessoria_migrator` e dá as
+permissões, inclusive as padrão para as tabelas que as próximas migrações criarem.
+
+**No ambiente local (já configurado):**
+
+- Volume novo: o Postgres roda os dois scripts na primeira subida (`docker-entrypoint-initdb.d`).
+- Volume que já existe: `make db-roles` uma vez.
+- A API da docker-compose usa `assessoria_app` e roda as migrações da subida com `assessoria_migrator`.
+- No `.env` (para `make dev` e `make migrate`), use os dois endereços do `.env.example`. Sem
+  `MIGRATION_DATABASE_URL`, as migrações usam `DATABASE_URL`, como antes.
+- **Rode as migrações sempre com o `assessoria_migrator`.** Tabela criada por outro usuário não
+  ganha as permissões padrão, e a API não consegue ler; nesse caso, `make db-roles` corrige.
+- Os testes de integração continuam com o superusuário no `TEST_DATABASE_URL` (recriam o esquema).
+  O `tests/security` aplica os dois scripts no banco de teste e roda a API como `assessoria_app`.
+
+**Proposta para produção (não aplicada; decidir junto com o deploy):**
+
+1. Criar `assessoria_migrator` e `assessoria_app` com senhas fortes guardadas no cofre de segredos
+   (nunca as de desenvolvimento), sem `SUPERUSER`, `CREATEDB` nem `CREATEROLE`.
+2. Rodar `docker/postgres/02-permissoes.sql` com o administrador do banco gerenciado.
+3. As migrações rodam num passo próprio do deploy com o `assessoria_migrator`. A API recebe só o
+   `DATABASE_URL` do `assessoria_app`, e **não** roda `alembic upgrade head` na subida (hoje o `CMD`
+   do Dockerfile roda; em produção, separar).
+4. Limites no usuário da API: `ALTER ROLE assessoria_app SET statement_timeout = '5s'` (uma consulta
+   presa não segura uma conexão) e `CONNECTION LIMIT` do tamanho do pool.
+5. Conexão só por TLS (`sslmode=require`) e o banco fora da internet.
+
+### sqlmap (só no Docker local, nunca no banco com dados reais)
+
+O sqlmap tenta injetar de verdade e, com `--risk=3`, usa payloads que **alteram ou apagam linhas**.
+Rode **só contra a `api-fuzz`** (banco descartável `assessoria_fuzz`), nunca contra o banco de
+desenvolvimento com dados que importam, e **nunca** contra homologação ou produção.
+
+```bash
+FUZZ_KEEP=1 make fuzz      # recria o assessoria_fuzz e deixa a API em http://localhost:8001
+
+# Entra como o administrador do seed da Aurora (lido do próprio seed)
+LOGIN=$(uv run --quiet python -c "import json; from assessoria.scripts.seed import ONLY_ADMIN as a; print(json.dumps({'email': a[0].email, 'password': a[0].password}))")
+COOKIE=$(curl -fsS -c - -o /dev/null -H "Content-Type: application/json" --data "$LOGIN" \
+  http://localhost:8001/auth/login | awk '$6 == "assessoria_session" { print $7 }')
+SQLMAP="uvx sqlmap --batch --dbms=PostgreSQL --level=3 --risk=2 --cookie=assessoria_session=$COOKIE --output-dir=.fuzz/sqlmap"
+
+# Id no endereço (o * marca onde injetar)
+$SQLMAP -u "http://localhost:8001/conversations/c_joao*"
+# Query string
+$SQLMAP -u "http://localhost:8001/documents?baseId=b_manual" -p baseId
+# Corpo JSON (texto livre)
+$SQLMAP -u "http://localhost:8001/knowledge-bases" --method POST \
+  -H "Content-Type: application/json" --data '{"name": "Base*", "description": "teste"}'
+# Rota pública do widget (sem cookie: o token vai no Authorization)
+$SQLMAP -u "http://localhost:8001/widget/wk_aurora_demo*/sessions" --method POST \
+  -H "Content-Type: application/json" --data '{"name": "Ana"}'
+
+docker compose --profile fuzz stop api-fuzz   # ao terminar
+```
+
+Resultado esperado: "all tested parameters do not appear to be injectable". Os relatórios ficam em
+`.fuzz/sqlmap` (fora do git). `--risk=3` só com a `api-fuzz`, e sabendo que o banco vai ficar sujo.
+
 ## Próximos módulos e suas portas
 
 | Módulo | Portas previstas | Adaptadores |
@@ -640,6 +760,7 @@ Pontos que já ficam decididos:
 5. Ligue tudo em `container.py`.
 6. Migração: `uv run alembic revision --autogenerate -m "..."`, revise e tire imports da aplicação.
 7. Testes: caso de uso com fakes em `tests/unit`, contrato em `tests/api`, SQL em `tests/integration`. `make check` precisa passar com 90% ou mais.
+8. Rota com texto livre ou id novo: acrescente ao `tests/security/test_sql_injection.py` (`FREE_TEXT` ou `ID_ROUTES`).
 
 ## Testes
 
@@ -648,6 +769,7 @@ Pontos que já ficam decididos:
 | `tests/unit` | domínio, casos de uso, segurança e privacidade (redator, cifra, índice cego, logs, modelo sem dado pessoal), o grafo do LangGraph e os adaptadores dos provedores | adaptadores em memória (`tests/fakes.py`), relógio fixo, um modelo falso (`brain`) e clientes falsos no lugar dos SDKs. **Nenhum teste chama provedor de verdade** |
 | `tests/api` | contrato HTTP: corpo em camelCase, cookie, códigos de erro | `httpx.ASGITransport` com o container em memória |
 | `tests/integration` | migrações, repositórios SQL, nada em claro no banco (nem a chave do provedor, nem arquivo ou trecho de documento), auditoria só de inserção, `llm_usage` e `agent_runs` sem texto, busca de verdade no pgvector, leitor do Painel e o fluxo completo do widget ao LangGraph | Postgres real, quando `TEST_DATABASE_URL` existe (o CI sobe um) |
+| `tests/security` | SQL injection pela API inteira (texto livre literal, ids, buscas, nada de 500, tabelas intactas, nada acima de 2 s) e o usuário da API sem privilégio de dono | Postgres real com `TEST_DATABASE_URL`, API como `assessoria_app` (seção "Segurança") |
 | `tests/evals` | casos de memória da conversa e de intenção, pelo atendimento inteiro (`make eval`, job próprio no CI) | containers em memória com o modelo falso; confere o que cada etapa recebeu; linha de base em `baseline.json` |
 
 A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
@@ -672,6 +794,8 @@ A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 - Chave revogada depois de salva: a chamada falha e cai no reserva, mas a tela não mostra `status: error`. Falta marcar o provedor quando a chamada responder `auth_failed`.
 - Não há rota para encerrar conversa (modo `closed`).
 - Mensagens de validação do Pydantic (`details`) ainda em inglês; o `message` principal já é em português.
+- **Usuários do banco em produção** (seção "Segurança"): criar `assessoria_migrator` e `assessoria_app` com segredos do cofre, migrações num passo próprio do deploy, `statement_timeout` e TLS. Hoje só o ambiente local usa os dois usuários.
+- `make fuzz` fora do CI: entra num job próprio (agendado ou manual) quando o tempo de execução estiver estável.
 - Langfuse em produção: trocar todos os segredos do compose (`LANGFUSE_SALT`, `LANGFUSE_ENCRYPTION_KEY`, `LANGFUSE_NEXTAUTH_SECRET`, senhas do Postgres, ClickHouse, Redis e MinIO, login inicial), HTTPS na frente da tela e retenção dos dados no Langfuse (decisão 0015).
 - Admin global da plataforma: hoje o administrador pertence à empresa (MVP com um painel por empresa).
 - **Etapas próprias para revisão e junta.** Hoje as duas usam o modelo da etapa Assistentes (decisão 0016). Se um cliente precisar, por exemplo, de Assistentes no modelo pequeno e revisão num modelo melhor, criar as etapas `review` e `compose` (catálogo, `DEFAULT_STAGES` com o mesmo modelo dos Assistentes, `CallContext.stage` nas chamadas, cards na tela de IA).

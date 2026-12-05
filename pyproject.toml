@@ -50,7 +50,7 @@ dev = [
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 # tests/evals fica de fora: roda com "make eval", com linha de base própria (tests/evals/conftest.py).
-testpaths = ["tests/unit", "tests/api", "tests/integration"]
+testpaths = ["tests/unit", "tests/api", "tests/integration", "tests/security"]
 addopts = "-q"
 filterwarnings = [
     # O FastAPI importa um módulo antigo do OpenTelemetry (que veio com o Langfuse); não é código nosso.

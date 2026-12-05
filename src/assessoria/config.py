@@ -19,6 +19,10 @@ class Settings(BaseSettings):
 
     environment: Literal["development", "test", "production"] = "development"
     database_url: str = "postgresql+asyncpg://assessoria:assessoria@localhost:5432/assessoria"
+    #: Só para o Alembic: o usuário dono das tabelas. A API usa `database_url`, um usuário sem
+    #: CREATE, DROP nem ALTER (docs/ARCHITECTURE.md, "Usuários do banco"). Sem a variável, as
+    #: migrações usam `database_url`, como antes.
+    migration_database_url: str | None = None
 
     #: Mesmo nome que o front confere no proxy.ts (SESSION_COOKIE).
     session_cookie_name: str = "assessoria_session"

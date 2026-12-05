@@ -1,10 +1,14 @@
-.PHONY: install dev db migrate seed seed-vazio tunnel tunnel-url observability observability-down test test-unit test-all eval lint format typecheck check
+.PHONY: install dev db db-roles migrate seed seed-vazio tunnel tunnel-url observability observability-down test test-unit test-all eval lint format typecheck check fuzz
 
 install:        ## Instala as dependências (inclusive as de desenvolvimento)
 	uv sync
 
 db:             ## Sobe o Postgres local (Docker)
 	docker compose up -d db
+
+db-roles:       ## Cria o usuário da API e o das migrações no banco local que já existe (uma vez)
+	docker compose exec -T db psql -v ON_ERROR_STOP=1 -q -U assessoria -d assessoria < docker/postgres/01-papeis-dev.sql
+	docker compose exec -T db psql -v ON_ERROR_STOP=1 -q -U assessoria -d assessoria < docker/postgres/02-permissoes.sql
 
 migrate:        ## Aplica as migrações
 	uv run alembic upgrade head
@@ -54,3 +58,6 @@ typecheck:
 	uv run mypy
 
 check: lint typecheck test-unit test-all  ## Tudo que o CI roda
+
+fuzz:           ## Schemathesis contra uma API descartável (porta 8001), autenticado; falha em qualquer 500. Fora do CI
+	sh scripts/fuzz.sh

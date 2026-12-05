@@ -21,7 +21,8 @@ def _run(connection: Connection) -> None:
 
 
 async def _run_online() -> None:
-    url = config.get_main_option("sqlalchemy.url") or Settings().database_url
+    settings = Settings()
+    url = config.get_main_option("sqlalchemy.url") or settings.migration_database_url or settings.database_url
     engine = make_engine(url)
     async with engine.connect() as connection:
         await connection.run_sync(_run)

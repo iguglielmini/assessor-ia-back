@@ -129,6 +129,7 @@ Regras:
 ```bash
 make install        # uv sync
 make db             # Postgres com pgvector no Docker
+make db-roles       # usuário da API (sem CREATE/DROP/ALTER) e usuário das migrações num banco que já existe
 make migrate        # alembic upgrade head
 make seed           # Aurora e pessoas de demonstração
 make dev            # API em http://localhost:8000 (docs em /docs)
@@ -138,6 +139,7 @@ make test           # pytest com cobertura (falha abaixo de 90%)
 make test-unit      # só os unitários, mínimo de 90%: o portão do PR
 make check          # lint, mypy estrito e todos os testes (o que o CI roda)
 make eval           # memória da conversa e intenções pelo atendimento inteiro; falha se algum caso piorar (job próprio no CI)
+make fuzz           # Schemathesis contra uma API descartável (porta 8001), autenticado; falha em qualquer 500 (fora do CI)
 ```
 
 Migração nova: `uv run alembic revision --autogenerate -m "..."`, revise o arquivo gerado e

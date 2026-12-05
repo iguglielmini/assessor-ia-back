@@ -25,6 +25,7 @@ from .modules.identity.adapters.inbound.http import auth_router, company_router,
 from .modules.knowledge.adapters.inbound.http import router as knowledge_router
 from .modules.reports.adapters.inbound.http import router as reports_router
 from .shared.infrastructure.http.errors import install_error_handlers
+from .shared.infrastructure.http.guard import UnstorableUrlGuard
 from .shared.infrastructure.privacy.logging import install_log_redaction
 
 
@@ -80,6 +81,8 @@ def create_app(container: Container | None = None, settings: Settings | None = N
     app.include_router(channels_router.router)
     app.include_router(channels_webhooks.router)
     widget_router.install_widget_cors(app)
+    # Por último: o middleware adicionado por último é o mais externo, e a guarda vem antes de tudo.
+    app.add_middleware(UnstorableUrlGuard)
     return app
 
 

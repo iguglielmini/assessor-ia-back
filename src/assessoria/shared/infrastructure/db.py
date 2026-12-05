@@ -43,7 +43,9 @@ class UtcDateTime(TypeDecorator[datetime]):
 
 
 def make_engine(url: str) -> AsyncEngine:
-    return create_async_engine(url, pool_pre_ping=True)
+    # hide_parameters: a exceção do SQLAlchemy (e o log dela) não leva os valores da consulta, que
+    # podem ter texto do cliente ou dado pessoal (LGPD, regra 3).
+    return create_async_engine(url, pool_pre_ping=True, hide_parameters=True)
 
 
 def make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:

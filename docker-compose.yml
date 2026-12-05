@@ -8,7 +8,11 @@ services:
       POSTGRES_PASSWORD: assessoria
       POSTGRES_DB: assessoria
     ports: ["5432:5432"]
-    volumes: [pgdata:/var/lib/postgresql/data]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Usuário da API (sem CREATE, DROP nem ALTER) e usuário das migrações. Só roda em volume novo;
+      # num volume que já existe, rode "make db-roles" uma vez.
+      - ./docker/postgres:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U assessoria"]
       interval: 3s
@@ -22,12 +26,39 @@ services:
     # Sem elas, a API não abre o que já está cifrado no banco.
     env_file: .env
     environment:
-      # Dentro do Docker, o banco é o serviço "db" (no .env, é localhost).
-      DATABASE_URL: postgresql+asyncpg://assessoria:assessoria@db:5432/assessoria
+      # Dentro do Docker, o banco é o serviço "db" (no .env, é localhost). A API usa o usuário sem
+      # privilégio de dono; o "alembic upgrade head" da subida, o dono das tabelas.
+      DATABASE_URL: postgresql+asyncpg://assessoria_app:assessoria_app@db:5432/assessoria
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://assessoria_migrator:assessoria_migrator@db:5432/assessoria
       ENVIRONMENT: development
       # Idem para o Langfuse (perfil observability). Só vale se as chaves LANGFUSE_* estiverem no .env.
       LANGFUSE_HOST: http://langfuse-web:3000
     ports: ["8000:8000"]
+
+  # API só para o "make fuzz" (Schemathesis) e o sqlmap, em http://localhost:8001: banco descartável
+  # (assessoria_fuzz, recriado a cada "make fuzz"), seed da Aurora e nenhuma chave (sem .env): nada
+  # chama modelo pago, Telegram ou Twilio, e o banco de desenvolvimento fica intocado.
+  api-fuzz:
+    build: .
+    profiles: [fuzz]
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      ENVIRONMENT: development
+      DATABASE_URL: postgresql+asyncpg://assessoria_app:assessoria_app@db:5432/assessoria_fuzz
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://assessoria_migrator:assessoria_migrator@db:5432/assessoria_fuzz
+      TELEGRAM_POLLING: "false"
+      # O fuzz manda centenas de requisições ao widget do mesmo IP.
+      WIDGET_RATE_LIMIT_PER_MINUTE: "100000"
+    command:
+      - sh
+      - -c
+      - alembic upgrade head && python -m assessoria.scripts.seed && exec uvicorn assessoria.main:app --factory --host 0.0.0.0 --port 8000
+    ports: ["8001:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 2s
+      retries: 60
 
   # Túnel para o Twilio alcançar a API (WhatsApp): "make tunnel". Sem conta; a URL muda a cada vez.
   tunnel:
