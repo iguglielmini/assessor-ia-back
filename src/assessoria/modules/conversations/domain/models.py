@@ -130,6 +130,36 @@ class Conversation:
         return replace(self, **changes)  # type: ignore[arg-type]
 
 
+class MediaKind(StrEnum):
+    """O que o cliente mandou de arquivo. Nada disso é baixado, lido nem guardado (decisão 0017)."""
+
+    IMAGE = "image"
+    VIDEO = "video"
+    DOCUMENT = "document"
+
+
+#: O texto fixo que fica no histórico no lugar do arquivo. O agente vê isso, nunca o arquivo.
+MEDIA_MARKERS = {
+    MediaKind.IMAGE: "[o cliente enviou uma imagem, que não é lida por segurança]",
+    MediaKind.VIDEO: "[o cliente enviou um vídeo, que não é lido por segurança]",
+    MediaKind.DOCUMENT: "[o cliente enviou um arquivo, que não é lido por segurança]",
+}
+#: O que o cliente recebe quando manda foto ou arquivo (com ou sem legenda).
+MEDIA_REFUSED_REPLY = (
+    "Por segurança, não recebemos fotos nem arquivos por aqui, e nunca envie documentos pessoais. "
+    "Pode escrever ou mandar um áudio com a sua dúvida?"
+)
+MEDIA_NOTICE_LABEL = "Aviso de segurança"
+
+
+@dataclass(frozen=True, slots=True)
+class Media:
+    """Só o tipo e o tamanho (quando o canal informa). Sem nome de arquivo, endereço nem conteúdo."""
+
+    kind: MediaKind
+    size_bytes: int | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class Message:
     id: str
@@ -142,6 +172,8 @@ class Message:
     author_name: str | None = None
     #: Para mensagens do bot: quem respondeu (ex.: "Assistente provisório", "Aviso de privacidade").
     agent_label: str | None = None
+    #: Mensagem que era um arquivo do cliente: o texto é o marcador fixo (`MEDIA_MARKERS`).
+    media: Media | None = None
 
 
 @dataclass(frozen=True, slots=True)

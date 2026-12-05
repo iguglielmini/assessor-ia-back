@@ -282,3 +282,16 @@ async def test_renomear_empresa_e_assessor(db: Db) -> None:
         again = await uow.chat_settings.get("c_aurora")
         assert again is not None and (again.assistant_name, again.privacy_policy_url) == ("Lia", None)
         assert again.widget_key == "wk_aurora_demo"
+
+
+async def test_midia_do_cliente_guarda_so_tipo_e_tamanho(db: Db) -> None:
+    """Decisão 0017: a foto do seed (conversa do Rafael) volta com tipo e tamanho; o marcador fica cifrado."""
+    from assessoria.modules.conversations.domain.models import MEDIA_MARKERS, Media, MediaKind
+
+    async with db.uow() as uow:
+        thread = await uow.messages.thread("c_rafael")
+    photos = [m for m in thread if m.media is not None]
+    assert [(m.text, m.media) for m in photos] == [(MEDIA_MARKERS[MediaKind.IMAGE], Media(MediaKind.IMAGE, 184_320))]
+    assert all(m.media is None for m in thread if m not in photos)
+    raw = await db.all("SELECT media_kind, media_size, text_enc FROM messages WHERE media_kind IS NOT NULL")
+    assert "'image', 184320" in raw and "enviou uma imagem" not in raw

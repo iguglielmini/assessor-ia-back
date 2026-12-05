@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from assessoria.shared.domain.ids import new_id
 from assessoria.shared.domain.ports import Clock
 
-from ..domain.models import Author, Conversation, Message
+from ..domain.models import Author, Conversation, Media, Message
 
 CONVERSATION_NOT_FOUND = ("Não encontramos essa conversa.", "conversation_not_found")
 
@@ -47,6 +47,7 @@ def new_message(
     author_user_id: str | None = None,
     author_name: str | None = None,
     agent_label: str | None = None,
+    media: Media | None = None,
 ) -> Message:
     return Message(
         id=new_id("m"),
@@ -58,4 +59,5 @@ def new_message(
         author_user_id=author_user_id,
         author_name=author_name,
         agent_label=agent_label,
+        media=media,
     )

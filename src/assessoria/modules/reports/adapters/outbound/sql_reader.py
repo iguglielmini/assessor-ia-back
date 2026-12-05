@@ -152,7 +152,8 @@ class SqlReportsReader:
                 asked = [
                     m
                     for m in await uow.messages.thread(conversation_id)
-                    if m.author is Author.CUSTOMER and m.created_at <= at
+                    # O marcador de arquivo (decisão 0017) não é pergunta.
+                    if m.author is Author.CUSTOMER and m.media is None and m.created_at <= at
                 ]
                 if asked:
                     questions.append(Question(asked[-1].text, at))

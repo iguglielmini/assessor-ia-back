@@ -24,6 +24,7 @@ from assessoria.shared.domain.ids import new_id
 from assessoria.shared.domain.ports import Clock
 
 from ..domain.models import ChannelEvent, ChannelStatus, EventKind, TelegramChat, TelegramConnection
+from .media import media_result, media_summary
 from .ports import (
     ChannelsUnitOfWorkFactory,
     CustomerInbox,
@@ -142,6 +143,8 @@ class TelegramPoller:
         started = time.perf_counter()
         token = connection.token
         try:
+            if update.media:
+                return await self._media(connection, chat_id, update)
             if update.text is None or not update.text.strip():
                 await send_text(self._api, token, chat_id, NOT_TEXT_REPLY)
                 return self._event(connection, EventKind.RECEIVED, "Mensagem sem texto pelo Telegram", "Pedimos texto")
@@ -166,6 +169,20 @@ class TelegramPoller:
         if inbound.handed_off:
             result += " e passada para a equipe"
         return self._event(connection, EventKind.REPLIED, "Mensagem pelo Telegram", result)
+
+    async def _media(self, connection: TelegramConnection, chat_id: str, update: TelegramUpdate) -> ChannelEvent:
+        """Foto, vídeo ou documento (decisão 0017): nada é baixado. A legenda é atendida como texto."""
+        summary = media_summary(update.media, "Telegram")
+        try:
+            inbound = await self._inbox.receive_media(
+                connection.company_id, TELEGRAM, chat_id, update.name, update.media, update.caption
+            )
+        except DomainError as error:  # legenda longa demais, por exemplo
+            await send_text(self._api, connection.token, chat_id, error.message)
+            return self._event(connection, EventKind.RECEIVED, summary, "Não aceita")
+        for reply in inbound.replies:
+            await send_text(self._api, connection.token, chat_id, reply)
+        return self._event(connection, EventKind.RECEIVED, summary, media_result(update.caption))
 
     async def _try_send(self, token: str, chat_id: str, text: str) -> None:
         with contextlib.suppress(TelegramUnavailable, TelegramRejected):

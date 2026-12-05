@@ -28,6 +28,9 @@ from assessoria.shared.domain.privacy import PiiKind, PiiRedactor
 from ..domain.models import (
     HANDOFF_REASON_LABELS,
     MAX_MESSAGE_LENGTH,
+    MEDIA_MARKERS,
+    MEDIA_NOTICE_LABEL,
+    MEDIA_REFUSED_REPLY,
     Author,
     Channel,
     ChatSettings,
@@ -35,6 +38,7 @@ from ..domain.models import (
     Conversation,
     Handoff,
     HandoffOrigin,
+    Media,
     Message,
     Mode,
     WidgetSession,
@@ -134,6 +138,42 @@ class CustomerChatService:
     ) -> list[Message]:
         """Mensagem que chegou pelo Telegram ou pelo WhatsApp. O contato é achado pelo índice cego do
         identificador no canal (chat id, telefone) e criado na primeira mensagem."""
+        settings, contact = await self._channel_contact(company_id, channel, handle, name)
+        return await self.receive(settings, contact, text)
+
+    async def receive_media_from_channel(
+        self, company_id: str, channel: Channel, handle: str, name: str, media: Sequence[Media], caption: str | None
+    ) -> list[Message]:
+        """Foto, vídeo ou arquivo pelo Telegram ou pelo WhatsApp (decisão 0017). Nada foi baixado: chega só
+        o tipo e o tamanho. Cada arquivo vira um marcador fixo no histórico; a legenda, se houver, é
+        atendida como uma mensagem comum; por fim vai o aviso de segurança, sempre (mesmo com a equipe),
+        para o cliente saber que o arquivo não foi visto e não mandar documento pessoal."""
+        caption = (caption or "").strip()
+        if len(caption) > MAX_MESSAGE_LENGTH:
+            raise InvalidInput(f"Use até {MAX_MESSAGE_LENGTH} caracteres.", code="message_too_long")
+        settings, contact = await self._channel_contact(company_id, channel, handle, name)
+        stamp = Stamper(self._clock)
+        created: list[Message] = []
+        async with self._uow() as uow:
+            conversation, contact, _ = await self._open(uow, settings, contact, stamp, created)
+            for item in media:
+                marker = new_message(conversation, Author.CUSTOMER, MEDIA_MARKERS[item.kind], stamp.next(), media=item)
+                conversation = await _post(uow, conversation, marker, created)
+            await uow.commit()
+        if caption:
+            created += await self.receive(settings, contact, caption)
+        async with self._uow() as uow:
+            current = await uow.conversations.get(conversation.id) or conversation
+            notice = new_message(
+                current, Author.BOT, MEDIA_REFUSED_REPLY, Stamper(self._clock).next(), agent_label=MEDIA_NOTICE_LABEL
+            )
+            await _post(uow, current, notice, created)
+            await uow.commit()
+        return created
+
+    async def _channel_contact(
+        self, company_id: str, channel: Channel, handle: str, name: str
+    ) -> tuple[ChatSettings, Contact]:
         async with self._uow() as uow:
             settings = await uow.chat_settings.get(company_id)
             if settings is None:
@@ -150,7 +190,7 @@ class CustomerChatService:
                 )
                 await uow.contacts.add(contact)
                 await uow.commit()
-        return await self.receive(settings, contact, text)
+        return settings, contact
 
     async def receive(self, settings: ChatSettings, contact: Contact, text: str) -> list[Message]:
         """Regra comum a todos os canais: grava a mensagem do cliente e, se a conversa está com o bot, responde.
@@ -186,6 +226,41 @@ class CustomerChatService:
         self, uow: ConversationUnitOfWork, settings: ChatSettings, contact: Contact, text: str, stamp: Stamper
     ) -> _Incoming:
         created: list[Message] = []
+        conversation, contact, history = await self._open(uow, settings, contact, stamp, created)
+        conversation = await _post(
+            uow, conversation, new_message(conversation, Author.CUSTOMER, text, stamp.next()), created
+        )
+        if conversation.mode is not Mode.BOT:
+            return _Incoming(conversation.id, created, None, None)  # com a equipe: a pessoa responde pela caixa
+
+        context = [m for m in history if m.author is not Author.SYSTEM][-HISTORY_SIZE:]
+        state = await self._remember_order(uow, conversation, text)
+        texts = state.texts()
+        redaction = self._redactor.redact(*(m.text for m in context), *texts, text)
+        lines, rest = redaction.texts[: len(context)], redaction.texts[len(context) : -1]
+        view = state.with_texts(rest)
+        if state.order is not None:
+            # O número nunca vai ao modelo: só o marcador, que o `restore` desfaz na resposta.
+            view = replace(view, order=redaction.mark(PiiKind.PEDIDO, state.order))
+        agent_input = AgentInput(
+            company_id=contact.company_id,
+            conversation_id=conversation.id,
+            history=tuple(TurnMessage(m.author, t) for m, t in zip(context, lines, strict=True)),
+            text=redaction.texts[-1],
+            state=view,
+        )
+        return _Incoming(conversation.id, created, agent_input, redaction.restore)
+
+    async def _open(
+        self,
+        uow: ConversationUnitOfWork,
+        settings: ChatSettings,
+        contact: Contact,
+        stamp: Stamper,
+        created: list[Message],
+    ) -> tuple[Conversation, Contact, Sequence[Message]]:
+        """A conversa aberta do contato (ou uma nova) e, na primeira mensagem, o aviso de privacidade.
+        Devolve também o contato atualizado e o histórico de antes."""
         existing = await uow.conversations.open_for_contact(contact.id)
         history: Sequence[Message] = ()
         if existing is None:
@@ -211,31 +286,9 @@ class CustomerChatService:
                 conversation, Author.BOT, settings.privacy_notice(), at, agent_label=PRIVACY_NOTICE_LABEL
             )
             conversation = await _post(uow, conversation, notice, created)
-            await uow.contacts.save(_with_notice(contact, at))
-
-        conversation = await _post(
-            uow, conversation, new_message(conversation, Author.CUSTOMER, text, stamp.next()), created
-        )
-        if conversation.mode is not Mode.BOT:
-            return _Incoming(conversation.id, created, None, None)  # com a equipe: a pessoa responde pela caixa
-
-        context = [m for m in history if m.author is not Author.SYSTEM][-HISTORY_SIZE:]
-        state = await self._remember_order(uow, conversation, text)
-        texts = state.texts()
-        redaction = self._redactor.redact(*(m.text for m in context), *texts, text)
-        lines, rest = redaction.texts[: len(context)], redaction.texts[len(context) : -1]
-        view = state.with_texts(rest)
-        if state.order is not None:
-            # O número nunca vai ao modelo: só o marcador, que o `restore` desfaz na resposta.
-            view = replace(view, order=redaction.mark(PiiKind.PEDIDO, state.order))
-        agent_input = AgentInput(
-            company_id=contact.company_id,
-            conversation_id=conversation.id,
-            history=tuple(TurnMessage(m.author, t) for m, t in zip(context, lines, strict=True)),
-            text=redaction.texts[-1],
-            state=view,
-        )
-        return _Incoming(conversation.id, created, agent_input, redaction.restore)
+            contact = _with_notice(contact, at)
+            await uow.contacts.save(contact)
+        return conversation, contact, history
 
     async def _remember_order(
         self, uow: ConversationUnitOfWork, conversation: Conversation, text: str

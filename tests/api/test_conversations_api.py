@@ -11,7 +11,7 @@ Login = Callable[[str], Awaitable[httpx.Response]]
 # Campos exatos dos schemas zod (conversationSummarySchema, conversationDetailSchema, messageSchema).
 SUMMARY = {"id", "contactName", "channel", "lastMessage", "lastMessageAt", "mode", "assignee", "handoff"}
 DETAIL = SUMMARY | {"contactHandle", "messages"}
-MESSAGE = {"id", "author", "text", "createdAt", "authorName", "agentLabel"}
+MESSAGE = {"id", "author", "text", "createdAt", "authorName", "agentLabel", "media"}
 HANDOFF = {"origin", "reason", "note", "requestedBy", "at"}
 
 

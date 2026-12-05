@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import ARRAY, ForeignKey, Index, String, Text, UniqueConstraint
+from sqlalchemy import ARRAY, BigInteger, ForeignKey, Index, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from assessoria.shared.infrastructure.db import Base, UtcDateTime
@@ -86,6 +86,9 @@ class MessageRow(Base):
     author_name: Mapped[str | None] = mapped_column(String(80), nullable=True)
     agent_label: Mapped[str | None] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime())
+    #: Arquivo do cliente (decisão 0017): só o tipo e o tamanho. O arquivo nunca é baixado.
+    media_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    media_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 class HandoffRow(Base):

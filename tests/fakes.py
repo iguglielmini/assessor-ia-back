@@ -1233,7 +1233,10 @@ class MemoryReportsReader:
                 (
                     m
                     for m in self._chats.messages.values()
-                    if m.conversation_id == h.conversation_id and m.author.value == "customer" and m.created_at <= h.at
+                    if m.conversation_id == h.conversation_id
+                    and m.author.value == "customer"
+                    and m.media is None
+                    and m.created_at <= h.at
                 ),
                 key=lambda m: m.created_at,
             )
@@ -1402,6 +1405,10 @@ class FakeTwilio:
         self.unavailable = False
         #: Código de erro que o próximo envio recebe (ex.: 63016), como o Twilio responderia.
         self.refuse: int | None = None
+        #: (mensagem, mídia) apagadas da conta. Não há como baixar: o falso nem tem esse método.
+        self.deleted_media: list[tuple[str, str]] = []
+        #: O próximo pedido para apagar mídia falha assim (ex.: TwilioUnavailable("rede")).
+        self.fail_delete: Exception | None = None
 
     def _check(self, account_sid: str, auth_token: str) -> None:
         if self.unavailable:
@@ -1419,6 +1426,12 @@ class FakeTwilio:
         if self.refuse is not None:
             raise TwilioRefused(self.refuse)
         self.sent.append((to, body, status_callback))
+
+    async def delete_media(self, account_sid: str, auth_token: str, message_sid: str, media_sid: str) -> None:
+        self._check(account_sid, auth_token)
+        if self.fail_delete is not None:
+            raise self.fail_delete
+        self.deleted_media.append((message_sid, media_sid))
 
 
 class RecordingTelemetry:

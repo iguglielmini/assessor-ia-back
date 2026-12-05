@@ -35,6 +35,9 @@ from assessoria.modules.ai.domain.models import ProviderId, ProviderKey
 from assessoria.modules.conversations.adapters.outbound.persistence.sqlalchemy import SqlConversationUnitOfWork
 from assessoria.modules.conversations.application.ports import ConversationUnitOfWorkFactory
 from assessoria.modules.conversations.domain.models import (
+    MEDIA_MARKERS,
+    MEDIA_NOTICE_LABEL,
+    MEDIA_REFUSED_REPLY,
     Author,
     Channel,
     ChatSettings,
@@ -43,6 +46,8 @@ from assessoria.modules.conversations.domain.models import (
     Handoff,
     HandoffOrigin,
     HandoffReason,
+    Media,
+    MediaKind,
     Message,
     Mode,
 )
@@ -125,6 +130,8 @@ AURORA_CHAT = ChatSettings(
 )
 
 _T = tuple[Author, str, int, str | None, str | None]  # autor, texto, minutos atrás, quem da equipe, rótulo
+#: A mensagem de demonstração que era uma foto (decisão 0017): só o tipo e o tamanho, como no mock.
+_DEMO_MEDIA = {MEDIA_MARKERS[MediaKind.IMAGE]: Media(MediaKind.IMAGE, 184_320)}
 
 
 @dataclass(frozen=True)
@@ -220,6 +227,8 @@ def _demo_conversations(now: datetime) -> tuple[DemoConversation, ...]:
             Mode.HUMAN,
             (
                 (Author.CUSTOMER, "Minha bota chegou com a caixa amassada.", 45, None, None),
+                (Author.CUSTOMER, MEDIA_MARKERS[MediaKind.IMAGE], 44, None, None),
+                (Author.BOT, MEDIA_REFUSED_REPLY, 44, None, MEDIA_NOTICE_LABEL),
                 (Author.AGENT, "Oi, Rafael! Já gerei a etiqueta de troca e te mandei por aqui.", 30, "u_carlos", None),
             ),
             assignee_id="u_carlos",
@@ -297,6 +306,7 @@ async def seed_conversations(uow_factory: ConversationUnitOfWorkFactory, now: da
                         author_user_id=staff,
                         author_name=_STAFF_NAMES.get(staff) if staff else None,
                         agent_label=label,
+                        media=_DEMO_MEDIA.get(text) if author is Author.CUSTOMER else None,
                     )
                 )
             if demo.handoff:

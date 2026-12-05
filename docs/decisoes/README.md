@@ -25,6 +25,7 @@ explica a mudança. Assim dá para entender o histórico.
 | [0014](0014-avisos-de-transbordo-por-consulta-e-sem-conteudo.md) | Avisos de transbordo por consulta periódica, deduzidos do estado e sem conteúdo | Aceita |
 | [0015](0015-observabilidade-no-langfuse-so-com-metadados.md) | Observabilidade no Langfuse hospedado por nós, só com metadados | Aceita |
 | [0016](0016-padrao-rapido-e-economico-para-empresa-nova.md) | Padrão rápido e econômico para empresa nova; a tela de IA decide | Aceita |
+| [0017](0017-nenhuma-imagem-ou-arquivo-do-cliente.md) | Nenhuma imagem ou arquivo do cliente é lido, baixado, guardado ou mostrado | Aceita |
 
 ## Modelo para uma decisão nova
 

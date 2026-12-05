@@ -15,6 +15,8 @@ from typing import Any
 import httpx
 
 from assessoria.modules.channels.application.ports import (
+    MediaType,
+    ReceivedMedia,
     TelegramBot,
     TelegramRejected,
     TelegramUnavailable,
@@ -99,4 +101,40 @@ def _update(item: dict[str, Any]) -> TelegramUpdate:
     sender = message.get("from") or chat
     name = " ".join(str(sender[k]) for k in ("first_name", "last_name") if sender.get(k)).strip()
     text = message.get("text")
-    return TelegramUpdate(update_id, str(chat["id"]), name, text if isinstance(text, str) else None)
+    caption = message.get("caption")
+    return TelegramUpdate(
+        update_id,
+        str(chat["id"]),
+        name,
+        text if isinstance(text, str) else None,
+        media=_media(message),
+        caption=caption if isinstance(caption, str) else None,
+    )
+
+
+#: Campos de arquivo do Telegram, na ordem de conferência (a animação também vem com "document").
+_FILES: tuple[tuple[str, MediaType], ...] = (
+    ("video", "video"),
+    ("animation", "video"),
+    ("video_note", "video"),
+    ("document", "document"),
+)
+
+
+def _media(message: dict[str, Any]) -> tuple[ReceivedMedia, ...]:
+    """Foto, vídeo ou documento, sem baixar (decisão 0017): só o tipo e o tamanho. O nome do arquivo e o
+    `file_id` (com ele daria para baixar) são ignorados. Áudio e figurinha ficam de fora."""
+    photo = message.get("photo")
+    if isinstance(photo, list) and photo:
+        sizes = [p["file_size"] for p in photo if isinstance(p, dict) and isinstance(p.get("file_size"), int)]
+        return (ReceivedMedia("image", max(sizes) if sizes else None),)
+    for field, kind in _FILES:
+        item = message.get(field)
+        if not isinstance(item, dict):
+            continue
+        mime = item.get("mime_type")
+        if field == "document" and isinstance(mime, str) and mime.startswith("image/"):
+            kind = "image"  # foto mandada "como arquivo"
+        size = item.get("file_size")
+        return (ReceivedMedia(kind, size if isinstance(size, int) else None),)
+    return ()

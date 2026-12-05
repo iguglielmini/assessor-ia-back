@@ -28,9 +28,12 @@ from assessoria.shared.domain.ids import new_id
 from assessoria.shared.domain.ports import Clock
 
 from ..domain.models import MAX_JOINED, ChannelEvent, ChannelStatus, EventKind, WhatsappConnection
+from .media import media_result, media_summary
 from .ports import (
     ChannelsUnitOfWorkFactory,
     CustomerInbox,
+    MediaType,
+    ReceivedMedia,
     TwilioApi,
     TwilioRefused,
     TwilioRejected,
@@ -59,6 +62,15 @@ REFUSED_REASONS = {
 }
 
 _BOLD = re.compile(r"\*\*(.+?)\*\*")
+#: Fim do endereço de uma mídia no Twilio: os ids da mensagem e da mídia, para apagar. O endereço em si
+#: não é guardado nem baixado.
+_MEDIA_URL = re.compile(r"/Messages/([A-Z]{2}[0-9a-fA-F]{32})/Media/(ME[0-9a-fA-F]{32})/?$")
+#: O Twilio manda no máximo 10 mídias por mensagem.
+MAX_MEDIA = 10
+MEDIA_NOT_DELETED = "Não foi apagada da conta do Twilio. Apague pelo Console do Twilio"
+#: Um texto que é só um nome de arquivo ("RG_joana.pdf"). O Twilio não documenta mandar o nome do
+#: arquivo no Body, mas, se mandar, ele não vira legenda nem vai ao modelo.
+_FILENAME = re.compile(r"^[^\s/\\]{1,200}\.[A-Za-z0-9]{1,5}$")
 
 
 def signature(auth_token: str, url: str, params: Mapping[str, str]) -> str:
@@ -97,6 +109,35 @@ def whatsapp_chunks(text: str) -> list[str]:
     return chunks
 
 
+def media_type(content_type: str) -> MediaType | None:
+    """O tipo pelo Content-Type que o Twilio informa. Áudio: None (será transcrito; por ora, pedimos texto)."""
+    mime = content_type.strip().lower()
+    if mime.startswith("audio/"):
+        return None
+    if mime.startswith("image/"):
+        return "image"
+    if mime.startswith("video/"):
+        return "video"
+    return "document"
+
+
+def media_of(params: Mapping[str, str]) -> tuple[tuple[ReceivedMedia, ...], tuple[tuple[str, str], ...]]:
+    """As mídias de uma mensagem do webhook, sem baixar: o tipo de cada uma (o Twilio não informa o
+    tamanho no webhook) e os pares (mensagem, mídia) para apagar depois. Áudio também é apagado."""
+    count = params.get("NumMedia", "0")
+    total = min(int(count), MAX_MEDIA) if count.isdigit() else 0
+    media: list[ReceivedMedia] = []
+    stored: list[tuple[str, str]] = []
+    for i in range(total):
+        match = _MEDIA_URL.search(params.get(f"MediaUrl{i}", ""))
+        if match:
+            stored.append((match.group(1), match.group(2)))
+        kind = media_type(params.get(f"MediaContentType{i}", ""))
+        if kind is not None:
+            media.append(ReceivedMedia(kind))
+    return tuple(media), tuple(stored)
+
+
 def refused_reason(code: int | None) -> str:
     return REFUSED_REASONS.get(code or 0, f"erro {code} do Twilio" if code else "recusada pelo Twilio")
 
@@ -127,6 +168,9 @@ class WhatsappSender:
         for chunk in whatsapp_chunks(text):
             await self._api.send_whatsapp(connection.account_sid, connection.auth_token, to, chunk, callback)
 
+    async def delete_media(self, connection: WhatsappConnection, message_sid: str, media_sid: str) -> None:
+        await self._api.delete_media(connection.account_sid, connection.auth_token, message_sid, media_sid)
+
 
 @dataclass(frozen=True, slots=True)
 class Delivery:
@@ -135,8 +179,12 @@ class Delivery:
     connection: WhatsappConnection
     number: str
     name: str
-    #: None quando a mensagem não tem texto (foto, áudio, figurinha).
+    #: None quando a mensagem não tem texto. Com mídia, é a legenda.
     text: str | None
+    #: Imagem, vídeo ou documento (decisão 0017): só o tipo. Nada foi baixado.
+    media: tuple[ReceivedMedia, ...] = ()
+    #: (mensagem, mídia) de cada arquivo guardado no Twilio, inclusive áudio, para apagar depois.
+    twilio_media: tuple[tuple[str, str], ...] = ()
 
 
 class WhatsappInbound:
@@ -171,16 +219,39 @@ class WhatsappInbound:
             await uow.whatsapp.save(current)
             await uow.commit()
         text = params.get("Body", "")
-        return Delivery(current, number, params.get("ProfileName", ""), text if text.strip() else None)
+        media, twilio_media = media_of(params)
+        if media and _FILENAME.match(text.strip()):
+            text = ""
+        return Delivery(
+            current, number, params.get("ProfileName", ""), text if text.strip() else None, media, twilio_media
+        )
 
     async def deliver(self, delivery: Delivery) -> None:
         """Atende a mensagem e manda as respostas. Nunca levanta: roda depois da resposta ao Twilio."""
         lock = self._locks.setdefault(f"{delivery.connection.company_id}:{delivery.number}", asyncio.Lock())
         async with lock:
-            event = await self._attend(delivery)
+            events = [await self._attend(delivery)]
+        # Depois de registrar: a mídia sai da conta do Twilio (decisão 0017), mesmo se o atendimento falhou.
+        if not await self._delete_media(delivery):
+            events.append(
+                self._event(delivery.connection, EventKind.MEDIA_NOT_DELETED, "Mídia no Twilio", MEDIA_NOT_DELETED)
+            )
         async with self._uow() as uow:
-            await uow.events.add(event)
+            for event in events:
+                await uow.events.add(event)
             await uow.commit()
+
+    async def _delete_media(self, delivery: Delivery) -> bool:
+        """Apaga as mídias da mensagem no Twilio. False se alguma ficou (sem quebrar o fluxo)."""
+        deleted = True
+        for message_sid, media_sid in delivery.twilio_media:
+            try:
+                await self._sender.delete_media(delivery.connection, message_sid, media_sid)
+            except (TwilioRejected, TwilioRefused, TwilioUnavailable):
+                deleted = False
+        if not deleted:
+            logger.warning("mídia não apagada no Twilio (empresa %s)", delivery.connection.company_id)
+        return deleted
 
     async def status(self, key: str, url: str, params: Mapping[str, str], received: str) -> None:
         """Aviso de entrega do Twilio. Só a falha vira evento: "entregue" é o normal."""
@@ -220,6 +291,8 @@ class WhatsappInbound:
         started = time.perf_counter()
         connection, number = delivery.connection, delivery.number
         try:
+            if delivery.media:
+                return await self._media(delivery)
             if delivery.text is None:
                 await self._sender.send(connection, number, NOT_TEXT_REPLY)
                 return self._event(connection, EventKind.RECEIVED, "Mensagem sem texto pelo WhatsApp", "Pedimos texto")
@@ -253,6 +326,21 @@ class WhatsappInbound:
         if inbound.handed_off:
             result += " e passada para a equipe"
         return self._event(connection, EventKind.REPLIED, "Mensagem pelo WhatsApp", result)
+
+    async def _media(self, delivery: Delivery) -> ChannelEvent:
+        """Foto, vídeo ou documento (decisão 0017): nada é baixado. A legenda é atendida como texto."""
+        connection, number = delivery.connection, delivery.number
+        summary = media_summary(delivery.media, "WhatsApp")
+        try:
+            inbound = await self._inbox.receive_media(
+                connection.company_id, WHATSAPP, number, delivery.name, delivery.media, delivery.text
+            )
+        except DomainError as error:  # legenda longa demais, por exemplo
+            await self._sender.send(connection, number, error.message)
+            return self._event(connection, EventKind.RECEIVED, summary, "Não aceita")
+        for reply in inbound.replies:
+            await self._sender.send(connection, number, reply)
+        return self._event(connection, EventKind.RECEIVED, summary, media_result(delivery.text))
 
     async def _mark_rejected(self, connection: WhatsappConnection) -> None:
         async with self._uow() as uow:

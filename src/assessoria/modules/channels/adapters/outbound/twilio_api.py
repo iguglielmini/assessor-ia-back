@@ -46,8 +46,20 @@ class HttpTwilioApi:
             form["StatusCallback"] = status_callback
         await self._call("POST", f"/Accounts/{account_sid}/Messages.json", account_sid, auth_token, form)
 
+    async def delete_media(self, account_sid: str, auth_token: str, message_sid: str, media_sid: str) -> None:
+        # Só apaga, nunca baixa (decisão 0017). 404: já não existe, que é o que se queria.
+        path = f"/Accounts/{account_sid}/Messages/{message_sid}/Media/{media_sid}.json"
+        await self._call("DELETE", path, account_sid, auth_token, missing_ok=True)
+
     async def _call(
-        self, method: str, path: str, account_sid: str, auth_token: str, form: dict[str, str] | None = None
+        self,
+        method: str,
+        path: str,
+        account_sid: str,
+        auth_token: str,
+        form: dict[str, str] | None = None,
+        *,
+        missing_ok: bool = False,
     ) -> Any:
         try:
             async with httpx.AsyncClient(transport=self._transport, timeout=self._timeout) as client:
@@ -56,6 +68,8 @@ class HttpTwilioApi:
                 )
         except httpx.HTTPError as error:
             raise TwilioUnavailable(type(error).__name__) from None
+        if missing_ok and response.status_code == 404:
+            return None
         if response.status_code in (401, 403, 404):
             raise TwilioRejected(str(response.status_code))
         if response.status_code == 429 or response.status_code >= 500:

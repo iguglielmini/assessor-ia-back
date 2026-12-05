@@ -22,6 +22,7 @@ from assessoria.modules.conversations.domain.models import (
     Handoff,
     HandoffOrigin,
     HandoffReason,
+    MediaKind,
     Message,
     Mode,
 )
@@ -70,6 +71,13 @@ class ConversationSummaryOut(CamelModel):
         )
 
 
+class MediaOut(CamelModel):
+    """Arquivo do cliente que não foi lido (decisão 0017): sem nome, endereço nem miniatura."""
+
+    kind: MediaKind
+    size_bytes: int | None
+
+
 class MessageOut(CamelModel):
     id: str
     author: Author
@@ -77,6 +85,7 @@ class MessageOut(CamelModel):
     created_at: UtcDatetime
     author_name: str | None
     agent_label: str | None
+    media: MediaOut | None
 
     @classmethod
     def of(cls, m: Message) -> MessageOut:
@@ -87,6 +96,7 @@ class MessageOut(CamelModel):
             created_at=m.created_at,
             author_name=m.author_name,
             agent_label=m.agent_label,
+            media=MediaOut(kind=m.media.kind, size_bytes=m.media.size_bytes) if m.media else None,
         )
 
 

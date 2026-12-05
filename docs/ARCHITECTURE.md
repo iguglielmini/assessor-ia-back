@@ -124,6 +124,10 @@ container.py      ──►  todos (é o único que conhece as duas pontas)
 | `POST /webhooks/twilio/whatsapp/{chave}`, `POST /webhooks/twilio/status/{chave}` | públicas, com assinatura do Twilio: mensagens do WhatsApp e avisos de entrega |
 | `GET /health` | verificação de saúde |
 
+Mídia do cliente (decisão 0017): cada mensagem de `GET /conversations/{id}` traz
+`media: {kind: "image" | "video" | "document", sizeBytes: number | null} | null`. Os eventos de canal
+ganham o tipo `media_not_deleted`.
+
 Os demais contratos estão descritos no `docs/ARCHITECTURE.md` do front, por tela.
 
 ### Contrato com o front (fatia 2.1)
@@ -516,7 +520,7 @@ contados no fuso da empresa, e cada indicador vem com o período anterior de mes
 | Execuções com falha | `agent_runs` com erro |
 | Agentes | especialistas ativos da versão no ar: conversas, resolução, latência p50/p95, falhas e tokens (`llm_usage`) |
 | Documentos mais citados | `agent_runs.cited_documents` |
-| Perguntas sem resposta | a última mensagem do cliente antes de cada transbordo automático por falta de resposta, **redigida** e agrupada pelo texto. **Só para administrador e gerente**; para o funcionário, a lista vem vazia (ele não lê a fila) |
+| Perguntas sem resposta | a última mensagem do cliente (sem contar marcadores de mídia) antes de cada transbordo automático por falta de resposta, **redigida** e agrupada pelo texto. **Só para administrador e gerente**; para o funcionário, a lista vem vazia (ele não lê a fila) |
 | Canais | conversas por canal; os erros ficam em 0 até a fatia de canais |
 
 ## Canais (fatia 4: Telegram)
@@ -541,8 +545,8 @@ InboxService.send_message (equipe) → ChannelSender → sendMessage
 - **Token recusado** na leitura (trocado no BotFather): a conexão fica `error`, com a mensagem para
   conectar de novo, e a leitura para. Rede fora: espera de 1 a 60 s e tenta de novo.
 - **Contato**: o chat id do Telegram é o `handle` do contato, cifrado e com índice cego, como os
-  telefones. Só conversa direta com o bot; grupos ficam de fora. Mensagem sem texto recebe um pedido
-  de texto.
+  telefones. Só conversa direta com o bot; grupos ficam de fora. Áudio e figurinha recebem um pedido
+  de texto; foto, vídeo e arquivo seguem a regra de mídia (abaixo).
 - **Teste** (`POST /channels/telegram/test`): vai para o último chat que falou com o bot (guardado
   cifrado). Sem ninguém ainda: `409 no_chat`.
 - **Resposta da equipe**: `ChannelSender` implementa o `MessageSender` de conversas e manda pelo bot.
@@ -577,6 +581,45 @@ InboxService.send_message (equipe) → ChannelSender → WhatsappSender
 - **Teste**: vai para o último número que falou com o Sandbox; a tela mostra `+55 83 ••••-7678`.
 - **Túnel em desenvolvimento**: `make tunnel` e `make tunnel-url`; a URL vai no `PUBLIC_API_URL` do `.env`
   (`docker compose up -d api` para valer) e no Sandbox do Twilio. Com https, cada envio pede o aviso de entrega.
+
+### Foto, vídeo e arquivo do cliente (decisão 0017)
+
+Nenhuma imagem ou arquivo do cliente é lido, baixado, guardado ou mostrado: pode ser documento pessoal
+(RG, CPF, CNH) e não dá para saber sem abrir.
+
+```
+Telegram: _update lê só o tipo e o file_size (photo, document, video, animation, video_note)
+WhatsApp: media_of lê só MediaContentType{N} e os SIDs de MediaUrl{N} (até 10)
+  └─ CustomerInbox.receive_media → CustomerChatService.receive_media_from_channel
+       1. um marcador fixo por mídia, do cliente, com Message.media = {tipo, tamanho}
+       2. a legenda, se houver, vira mensagem comum (receive: redator, agente ou equipe)
+       3. o aviso de segurança, do bot, rótulo "Aviso de segurança" (sempre, mesmo com a equipe)
+WhatsApp, depois de atender: DELETE .../Messages/{MM}/Media/{ME}.json de cada mídia (inclusive áudio)
+```
+
+- **O que fica:** tipo (`image`, `video`, `document`), tamanho em bytes quando o canal informa (o Telegram
+  informa; o webhook do Twilio não) e o horário da mensagem. Colunas `messages.media_kind` e
+  `messages.media_size` (migração `0011_midia_restrita`). `file_id`, `file_name`, URL e conteúdo nunca
+  são lidos para o domínio; nada é baixado (o Telegram só recebe `getUpdates` e `sendMessage`).
+- **Marcadores** (`MEDIA_MARKERS` em `conversations/domain/models.py`): "[o cliente enviou uma imagem, que
+  não é lida por segurança]", e os de vídeo e arquivo. Vão ao agente como texto do histórico; o arquivo nunca.
+- **Aviso ao cliente** (`MEDIA_REFUSED_REPLY`): "Por segurança, não recebemos fotos nem arquivos por aqui, e
+  nunca envie documentos pessoais. Pode escrever ou mandar um áudio com a sua dúvida?". Com legenda, vai
+  depois da resposta à legenda. Legenda acima de 4000 caracteres: nada é gravado, o cliente recebe o erro.
+- **Classificação:** documento do Telegram com `mime_type` `image/*` conta como imagem; animação e vídeo
+  redondo, como vídeo. No WhatsApp, `image/*` (inclusive figurinha `image/webp`) é imagem, `video/*` é
+  vídeo, o resto é arquivo. Áudio (`audio/*`, `voice`) ainda não é atendido: recebe o pedido de texto, como
+  antes, mas no WhatsApp também é apagado do Twilio.
+- **Nome de arquivo no WhatsApp:** o Twilio não documenta mandar o nome, mas um `Body` que parece só um
+  nome de arquivo (`RG_joana.pdf`) é descartado quando a mensagem tem mídia, em vez de virar legenda.
+- **Apagar no Twilio:** pelo SID da mensagem e da mídia, com as credenciais da empresa. `404` conta como
+  apagada. Qualquer falha vira o evento `media_not_deleted` ("Mídia no Twilio", com o pedido para apagar
+  pelo Console) e um log sem conteúdo; o atendimento não é afetado.
+- **Eventos:** `received` com resumo "Imagem pelo Telegram" (ou "2 arquivos pelo WhatsApp") e resultado
+  "Não lida, por segurança" ou "Legenda recebida; arquivo não lido, por segurança". Nunca nome, URL ou SID.
+- **Painel:** as perguntas sem resposta ignoram os marcadores de mídia.
+- **Tela de Conversas:** `MessageOut.media` (`{kind, sizeBytes}` ou `null`); o front mostra "Imagem
+  restrita" ou "Arquivo restrito" com cadeado, sem miniatura, link nem nome.
 
 ## Configurações
 
@@ -802,6 +845,17 @@ A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 - **`make eval-real` (fatia 2.1, depois do passo 5):** os casos de `tests/evals` medem o contexto com o modelo falso. Medir a resposta ("e no azul?" vai para o produto certo, "41" aparece na resposta) exige um provedor de verdade. Será um alvo opcional, rodado à mão antes de cada versão, com **teto de gasto por execução** e um **subconjunto dos casos**. **Nunca no CI.**
 - **Rota para encerrar conversa** (modo `closed`). Hoje o `make eval` encerra a conversa mudando direto o banco em memória (caso do cliente que volta).
 - **Reconhecer o visitante do widget que volta.** Hoje cada sessão do chat do site é um contato novo, sem identificador; reconhecer exigiria um identificador persistente no navegador, com **consentimento por cookie** (LGPD). Até lá, o cliente que volta só é reconhecido no Telegram e no WhatsApp.
+- **Imagens e arquivos do cliente (decisão 0017).** Hoje nada é lido. Para tratar, no mínimo: ler o texto
+  (OCR ou extração) e passar pelo `PiiRedactor` antes de qualquer modelo, como os documentos da base;
+  guardar o arquivo **cifrado fora do banco** (um `FileVault` em armazenamento de objetos, chave por
+  empresa); **retenção** própria e curta, apagada pelo mesmo job de retenção das conversas; mostrar à
+  equipe só por **link temporário** (assinado, minutos de validade) com `AuditLog` de quem abriu; e
+  continuar apagando do Twilio. Precisa de decisão nova substituindo a 0017.
+- **Áudio do cliente (planejado).** Baixar com autenticação, limite de tipo e duração (3 min sugeridos),
+  transcrever atrás de uma porta `MediaTranscriber` com provedor reserva, em fila, com "Recebi seu áudio,
+  já te respondo"; transcrição pelo `PiiRedactor` antes de qualquer modelo; áudio descartado depois;
+  etapa "Áudio" na tela de IA com custo por minuto. Até lá, áudio recebe o pedido de texto, e o aviso de
+  segurança já convida a mandar áudio (decidir se muda o texto até lá).
 - **Contrato com o front para a memória da conversa:** mostrar o estado e o carrinho na tela de Conversas quando a conversa chega à equipe (formato na resposta de `GET /conversations/{id}`, a definir junto com o mock do front). Quem pode ver segue as regras da caixa: o funcionário só depois de assumir.
 
 ## Ideias de melhoria

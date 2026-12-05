@@ -6,9 +6,24 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import TracebackType
-from typing import Protocol, Self
+from typing import Literal, Protocol, Self
 
 from ..domain.models import ChannelEvent, TelegramConnection, WhatsappConnection
+
+# ---------- mídia (decisão 0017) ----------
+
+#: Imagem, vídeo ou qualquer outro arquivo. Áudio não entra aqui: será transcrito (pendência).
+MediaType = Literal["image", "video", "document"]
+
+
+@dataclass(frozen=True, slots=True)
+class ReceivedMedia:
+    """Um arquivo que o cliente mandou e que **não é baixado**: só o tipo e o tamanho, quando o canal
+    informa. Nunca o nome do arquivo, o endereço nem o conteúdo."""
+
+    kind: MediaType
+    size_bytes: int | None = None
+
 
 # ---------- Telegram ----------
 
@@ -28,6 +43,9 @@ class TelegramUpdate:
     name: str = ""
     #: None quando a mensagem não é texto (foto, áudio, figurinha).
     text: str | None = None
+    #: Foto, vídeo ou documento (sem baixar). Vem com a legenda, se houver.
+    media: tuple[ReceivedMedia, ...] = ()
+    caption: str | None = None
 
 
 class TelegramRejected(Exception):
@@ -79,6 +97,10 @@ class TwilioApi(Protocol):
         """`to` em E.164 ("+5583..."); o envio sai do número do Sandbox."""
         ...
 
+    async def delete_media(self, account_sid: str, auth_token: str, message_sid: str, media_sid: str) -> None:
+        """Apaga da conta do Twilio a mídia de uma mensagem recebida (decisão 0017). Já apagada não é erro."""
+        ...
+
 
 # ---------- conversas ----------
 
@@ -97,6 +119,17 @@ class CustomerInbox(Protocol):
     """A conversa com o cliente, no módulo de conversas: a mesma regra do chat do site."""
 
     async def receive(self, company_id: str, channel: str, handle: str, name: str, text: str) -> Inbound: ...
+    async def receive_media(
+        self,
+        company_id: str,
+        channel: str,
+        handle: str,
+        name: str,
+        media: Sequence[ReceivedMedia],
+        caption: str | None,
+    ) -> Inbound:
+        """Foto, vídeo ou arquivo: vira marcador no histórico, a legenda é atendida e vai o aviso de segurança."""
+        ...
 
 
 # ---------- persistência ----------

@@ -42,6 +42,8 @@ class EventKind(StrEnum):
     SEND_FAILED = "send_failed"
     CONNECTED = "connected"
     TEST_SENT = "test_sent"
+    #: A mídia que o cliente mandou não foi apagada da conta do Twilio (decisão 0017).
+    MEDIA_NOT_DELETED = "media_not_deleted"
 
 
 @dataclass(frozen=True, slots=True)

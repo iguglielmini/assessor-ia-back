@@ -27,6 +27,8 @@ from assessoria.modules.conversations.domain.models import (
     Handoff,
     HandoffOrigin,
     HandoffReason,
+    Media,
+    MediaKind,
     Message,
     Mode,
     WidgetSession,
@@ -328,6 +330,8 @@ class SqlMessageRepository:
                 author_name=message.author_name,
                 agent_label=message.agent_label,
                 created_at=message.created_at,
+                media_kind=message.media.kind.value if message.media else None,
+                media_size=message.media.size_bytes if message.media else None,
             )
         )
         await self._db.flush()
@@ -343,6 +347,7 @@ class SqlMessageRepository:
             author_user_id=row.author_user_id,
             author_name=row.author_name,
             agent_label=row.agent_label,
+            media=Media(MediaKind(row.media_kind), row.media_size) if row.media_kind else None,
         )
 
 
