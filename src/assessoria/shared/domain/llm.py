@@ -58,16 +58,23 @@ class LlmRequest:
     #: esses dois pontos; os outros ignoram (o Gemini e a OpenAI fazem cache sozinhos, pelo prefixo).
     cache_system: int = 0
     cache_messages: int = 0
+    #: Agrupa no provedor os pedidos que começam igual (OpenAI: `prompt_cache_key`). Quem preenche é o
+    #: gateway, com um hash de empresa, etapa e assistente: nunca dado pessoal nem texto da conversa.
+    cache_key: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class LlmResult:
     text: str
+    #: Tudo o que entrou, lido do cache ou não.
     input_tokens: int
     output_tokens: int
     data: dict[str, Any] | None = None
     #: Região onde o provedor rodou, quando ele informa (transferência internacional, regra 9).
     region: str | None = None
+    #: Parte de `input_tokens` lida do cache do provedor (mais barata) e gravada nele (pode custar mais).
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 @dataclass(frozen=True, slots=True)

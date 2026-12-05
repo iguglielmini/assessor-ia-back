@@ -14,29 +14,62 @@ from assessoria.shared.domain.llm import Stage
 
 from .models import ModelInfo, ProviderId, StageConfig, Tier
 
-PRICE_VERSION = "2026-12-01"
+PRICE_VERSION = "2026-12-05"
 
 _CHAT = (Stage.ROUTER, Stage.SPECIALISTS, Stage.OCR)
 _EMBED = (Stage.EMBEDDINGS,)
 
 
 def _m(
-    model_id: str, provider: ProviderId, name: str, stages: tuple[Stage, ...], tier: Tier, inp: str, out: str
+    model_id: str,
+    provider: ProviderId,
+    name: str,
+    stages: tuple[Stage, ...],
+    tier: Tier,
+    inp: str,
+    out: str,
+    read: str | None = None,
+    write: str | None = None,
 ) -> ModelInfo:
-    return ModelInfo(model_id, provider, name, stages, tier, Decimal(inp), Decimal(out))
+    return ModelInfo(
+        model_id,
+        provider,
+        name,
+        stages,
+        tier,
+        Decimal(inp),
+        Decimal(out),
+        None if read is None else Decimal(read),
+        None if write is None else Decimal(write),
+    )
 
 
+#: Preços conferidos em 2026-12-05 nas páginas dos provedores (US$ por milhão de tokens): entrada, saída,
+#: entrada lida do cache e entrada gravada no cache.
+#: - Anthropic: ler do cache custa 0,1x a entrada; gravar (cache de 5 minutos), 1,25x.
+#: - OpenAI: ler do cache custa 0,1x; gravar só é cobrado à parte nos gpt-6.x (1,25x, cache de 30 min).
+#: - Gemini: cache implícito; ler custa 0,1x e gravar não tem cobrança à parte (nem armazenamento).
 MODELS: tuple[ModelInfo, ...] = (
-    _m("claude-haiku-5-5", ProviderId.ANTHROPIC, "Claude Haiku 5.5", _CHAT, Tier.FAST, "0.10", "0.50"),
-    _m("claude-sonnet-5-5", ProviderId.ANTHROPIC, "Claude Sonnet 5.5", _CHAT, Tier.BALANCED, "2.00", "10.00"),
-    _m("claude-opus-5-5", ProviderId.ANTHROPIC, "Claude Opus 5.5", _CHAT, Tier.BEST, "4.00", "20.00"),
-    _m("gpt-5.4-mini", ProviderId.OPENAI, "GPT-5.4 mini", _CHAT, Tier.FAST, "0.75", "4.50"),
-    _m("gpt-6.2-sol", ProviderId.OPENAI, "GPT-6.2 Sol", _CHAT, Tier.BALANCED, "2.00", "10.00"),
-    _m("gpt-6.2-astra", ProviderId.OPENAI, "GPT-6.2 Astra", _CHAT, Tier.BEST, "8.00", "40.00"),
+    _m("claude-haiku-5-5", ProviderId.ANTHROPIC, "Claude Haiku 5.5", _CHAT, Tier.FAST, "0.10", "0.50", "0.01", "0.125"),
+    _m(
+        "claude-sonnet-5-5",
+        ProviderId.ANTHROPIC,
+        "Claude Sonnet 5.5",
+        _CHAT,
+        Tier.BALANCED,
+        "2.00",
+        "10.00",
+        "0.20",
+        "2.50",
+    ),
+    _m("claude-opus-5-5", ProviderId.ANTHROPIC, "Claude Opus 5.5", _CHAT, Tier.BEST, "4.00", "20.00", "0.40", "5.00"),
+    _m("gpt-5.4-mini", ProviderId.OPENAI, "GPT-5.4 mini", _CHAT, Tier.FAST, "0.75", "4.50", "0.075"),
+    _m("gpt-6.2-sol", ProviderId.OPENAI, "GPT-6.2 Sol", _CHAT, Tier.BALANCED, "2.00", "10.00", "0.10", "2.50"),
+    _m("gpt-6.2-astra", ProviderId.OPENAI, "GPT-6.2 Astra", _CHAT, Tier.BEST, "8.00", "40.00", "0.40", "10.00"),
     _m("text-embedding-3-small", ProviderId.OPENAI, "text-embedding-3-small", _EMBED, Tier.FAST, "0.02", "0"),
-    _m("gemini-3.5-flash-lite", ProviderId.GEMINI, "Gemini 3.5 Flash-Lite", _CHAT, Tier.FAST, "0.30", "2.50"),
-    _m("gemini-3.8-flash", ProviderId.GEMINI, "Gemini 3.8 Flash", _CHAT, Tier.BALANCED, "0.75", "3.75"),
-    _m("gemini-3.1-pro-preview", ProviderId.GEMINI, "Gemini 3.1 Pro", _CHAT, Tier.BEST, "2.00", "12.00"),
+    _m("gemini-3.5-flash-lite", ProviderId.GEMINI, "Gemini 3.5 Flash-Lite", _CHAT, Tier.FAST, "0.30", "2.50", "0.03"),
+    _m("gemini-3.8-flash", ProviderId.GEMINI, "Gemini 3.8 Flash", _CHAT, Tier.BALANCED, "0.75", "3.75", "0.075"),
+    _m("gemini-3.1-pro-preview", ProviderId.GEMINI, "Gemini 3.1 Pro", _CHAT, Tier.BEST, "2.00", "12.00", "0.20"),
     _m("gemini-embedding-2", ProviderId.GEMINI, "Gemini Embedding 2", _EMBED, Tier.BALANCED, "0.20", "0"),
 )
 
@@ -49,10 +82,13 @@ DEFAULT_REGION: dict[ProviderId, str] = {
     ProviderId.ANTHROPIC: "global",
 }
 
-#: Etapas de uma empresa que ainda não escolheu os modelos.
+#: Etapas de uma empresa que ainda não escolheu os modelos (decisão 0016). A escolha na tela de IA
+#: sempre vence: isto vale só para a etapa que a empresa nunca salvou. Recepção e Assistentes começam
+#: no modelo rápido e econômico, com reserva de outro provedor. A revisão e a junta usam o modelo dos
+#: Assistentes (são chamadas da mesma etapa).
 DEFAULT_STAGES: dict[Stage, tuple[str, str | None]] = {
-    Stage.ROUTER: ("claude-opus-5-5", "gpt-6.2-sol"),
-    Stage.SPECIALISTS: ("claude-opus-5-5", "gpt-6.2-sol"),
+    Stage.ROUTER: ("claude-haiku-5-5", "gpt-5.4-mini"),
+    Stage.SPECIALISTS: ("claude-haiku-5-5", "gpt-5.4-mini"),
     Stage.EMBEDDINGS: ("text-embedding-3-small", None),
     Stage.OCR: ("claude-opus-5-5", None),
 }

@@ -62,7 +62,9 @@ reescreve para esta API sem o prefixo, então não há CORS.
   2.1. Memória da conversa (seção abaixo e `docs/ARCHITECTURE.md`): avaliação (`make eval`), ordem do prompt,
      estado estruturado, teto de tokens com resumo, cliente que volta e estado no transbordo. Vem antes das
      integrações de estoque e carrinho. Feitos: passos 1 a 3 (estado em `conversation_states`, migração `0008`;
-     regras de encaminhamento da Recepção; cache da Anthropic nos assistentes).
+     regras de encaminhamento da Recepção, com o motivo `rule`; estado depois do histórico e cache do prefixo
+     em qualquer provedor; custo com cache em `llm_usage`, migração `0010`; padrão rápido e econômico gravado
+     na criação da empresa, migração `0009`, decisão 0016).
   4. resto: limite de tentativas no login
   5. `privacy`: exportar e anonimizar os dados de um cliente, retenção (decisões jurídicas pendentes)
 - A camada de privacidade (LGPD, abaixo) nasce na fatia 1 e acompanha todas as outras.
@@ -116,7 +118,7 @@ Regras:
 2. **Estado estruturado da conversa**, persistido e no estado do LangGraph: assunto atual, produto e variações, pedido (mascarado), carrinho, ações prometidas ou feitas e correções do cliente (o valor novo substitui o antigo). Vai em toda chamada de recepção e de assistente e **nunca é resumido**.
 3. **O histórico vai completo até um teto de tokens por etapa** (configurável). Só acima do teto as mensagens mais antigas viram resumo, e as recentes continuam completas. **Nunca compactar por número de mensagens.**
 4. **O resumo é gerado a partir do texto já passado pelo `PiiRedactor`** e nunca contém dado pessoal.
-5. **Ordem do prompt:** regras de conduta, instrução da etapa, estado, histórico, trechos da base, mensagem nova. O histórico vem antes dos trechos para ficar no prefixo em cache entre mensagens.
+5. **Ordem do prompt:** instruções fixas (regras de conduta e instrução da etapa), histórico, estado, contexto (trechos da base), mensagem nova. O estado muda quase toda mensagem e vem **depois** do histórico, para não invalidar o prefixo em cache (instruções e histórico) em nenhum provedor.
 6. **A recepção recebe estado, resumo e últimas mensagens**, para entender continuações como "e no azul?".
 7. **Cliente que volta**, reconhecido pelo índice cego do identificador do canal, recebe o estado e o resumo da última conversa, dentro do prazo de retenção da empresa.
 8. **Ao passar para a equipe, o estado (incluindo o carrinho) vai junto**, para a pessoa não perguntar tudo de novo.

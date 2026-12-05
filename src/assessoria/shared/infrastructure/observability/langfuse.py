@@ -222,6 +222,16 @@ class _RunSpan:
         self._telemetry._finish_run(self._run_id, self._span, outcome)
 
 
+def _usage(outcome: CallOutcome) -> dict[str, int]:
+    """Tokens da chamada; o cache só aparece quando houve (lido ou gravado)."""
+    usage = {"input": outcome.input_tokens, "output": outcome.output_tokens}
+    if outcome.cache_read_tokens:
+        usage["cache_read_input_tokens"] = outcome.cache_read_tokens
+    if outcome.cache_write_tokens:
+        usage["cache_creation_input_tokens"] = outcome.cache_write_tokens
+    return usage
+
+
 class _CallSpan:
     def __init__(self, call: CallStart, observation: _Observation) -> None:
         self._call = call
@@ -230,7 +240,7 @@ class _CallSpan:
     def end(self, outcome: CallOutcome) -> None:
         try:
             self._observation.update(
-                usage_details={"input": outcome.input_tokens, "output": outcome.output_tokens},
+                usage_details=_usage(outcome),
                 # O mesmo custo da tela de IA (catálogo versionado), em dólar como o Langfuse espera;
                 # em reais e a cotação usada vão nos metadados.
                 cost_details={"total": float(outcome.cost_usd)},

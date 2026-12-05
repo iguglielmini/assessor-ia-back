@@ -39,6 +39,8 @@ class StageConfigOut(CamelModel):
     stage: Stage
     model_id: str
     fallback_model_id: str | None
+    #: O principal já é o mais barato entre os provedores conectados: rebaixar por orçamento não muda nada.
+    at_cheapest: bool
 
 
 class BudgetOut(CamelModel):
@@ -77,7 +79,12 @@ class AiConfigOut(CamelModel):
                 for m in view.models
             ],
             stages=[
-                StageConfigOut(stage=s.stage, model_id=s.model_id, fallback_model_id=s.fallback_model_id)
+                StageConfigOut(
+                    stage=s.stage,
+                    model_id=s.model_id,
+                    fallback_model_id=s.fallback_model_id,
+                    at_cheapest=s.stage in view.at_cheapest,
+                )
                 for s in view.stages
             ],
             budget=BudgetOut(
@@ -131,6 +138,15 @@ class ModelUsageOut(CamelModel):
     fallback_calls: int
 
 
+class CacheOut(CamelModel):
+    """Cache do provedor no período: entrada lida do cache e gravada nele, e a economia (em reais;
+    negativa quando gravar custou mais do que ler economizou)."""
+
+    read_tokens: int
+    write_tokens: int
+    savings: float
+
+
 class UsageOut(CamelModel):
     period: UsagePeriod
     currency: str = "BRL"
@@ -145,11 +161,17 @@ class UsageOut(CamelModel):
     by_day: list[DayOut]
     by_stage: list[StageUsageOut]
     by_model: list[ModelUsageOut]
+    cache: CacheOut
 
     @classmethod
     def of(cls, view: UsageView) -> UsageOut:
         return cls(
             period=view.period,
+            cache=CacheOut(
+                read_tokens=view.cache_read_tokens,
+                write_tokens=view.cache_write_tokens,
+                savings=_money(view.cache_savings),
+            ),
             total_cost=_money(view.total_cost),
             previous_total_cost=_money(view.previous_total_cost),
             conversations=view.conversations,

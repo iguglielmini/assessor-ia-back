@@ -39,6 +39,9 @@ class CallOutcome:
     region: str | None
     latency_ms: int
     error: str | None = None
+    #: Parte de `input_tokens` lida do cache do provedor e gravada nele.
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 @dataclass(frozen=True, slots=True)

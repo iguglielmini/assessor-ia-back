@@ -76,6 +76,10 @@ class LlmUsageRow(Base):
     is_fallback: Mapped[bool] = mapped_column(Boolean)
     error: Mapped[str | None] = mapped_column(String(40), nullable=True)
     cost_brl: Mapped[Decimal] = mapped_column(Numeric(14, 6))
+    #: Parte de `input_tokens` lida do cache e gravada nele, e quanto o cache economizou (decisão 0016).
+    cache_read_tokens: Mapped[int] = mapped_column(Integer, server_default="0")
+    cache_write_tokens: Mapped[int] = mapped_column(Integer, server_default="0")
+    cache_savings_brl: Mapped[Decimal] = mapped_column(Numeric(14, 6), server_default="0")
     price_version: Mapped[str] = mapped_column(String(16))
     usd_brl: Mapped[Decimal] = mapped_column(Numeric(10, 5))
     created_at: Mapped[datetime] = mapped_column(UtcDateTime())

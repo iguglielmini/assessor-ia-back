@@ -30,6 +30,7 @@ from assessoria.modules.agents.domain.models import (
 )
 from assessoria.modules.ai.adapters.outbound.persistence.sqlalchemy import SqlAiUnitOfWork
 from assessoria.modules.ai.application.ports import AiUnitOfWorkFactory
+from assessoria.modules.ai.application.service import record_default_stages
 from assessoria.modules.ai.domain.models import ProviderId, ProviderKey
 from assessoria.modules.conversations.adapters.outbound.persistence.sqlalchemy import SqlConversationUnitOfWork
 from assessoria.modules.conversations.application.ports import ConversationUnitOfWorkFactory
@@ -534,7 +535,10 @@ async def main(empty: bool = False) -> None:  # pragma: no cover - casca de linh
         ProviderId.OPENAI: env.get("OPENAI_API_KEY") or "",
         ProviderId.GEMINI: env.get("GEMINI_API_KEY") or "",
     }
-    providers = await seed_ai_keys(lambda: SqlAiUnitOfWork(factory, cipher), env_keys, datetime.now(UTC))
+    ai_uow = lambda: SqlAiUnitOfWork(factory, cipher)  # noqa: E731
+    # Empresa nova grava os modelos de cada etapa com o padrão vigente (decisão 0016).
+    await record_default_stages(ai_uow, AURORA.id)
+    providers = await seed_ai_keys(ai_uow, env_keys, datetime.now(UTC))
     await engine.dispose()
     print(f"{len(created)} pessoa(s) criada(s)." if created else "Nada a criar: os dados de demonstração já existem.")
     if chats:

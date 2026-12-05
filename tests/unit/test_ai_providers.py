@@ -81,6 +81,7 @@ async def test_anthropic_pede_saida_estruturada_e_reserva_no_servidor() -> None:
     assert result.data == {"ok": True}
     # Entrada conta tudo: sem cache (120), lido do cache (30) e gravado no cache (10).
     assert (result.input_tokens, result.output_tokens, result.region) == (160, 15, "us")
+    assert (result.cache_read_tokens, result.cache_write_tokens) == (30, 10)
     sent = create.kwargs
     assert sent["output_config"] == {"effort": "medium", "format": {"type": "json_schema", "schema": SCHEMA}}
     assert sent["fallbacks"] == "default" and sent["betas"] == ["server-side-fallback-2026-07-01"]
@@ -180,7 +181,8 @@ def test_um_cliente_por_chave() -> None:
 
 def _gpt(text: str | None, finish: str = "stop", refusal: str | None = None, usage: bool = True) -> SimpleNamespace:
     message = SimpleNamespace(content=text, refusal=refusal)
-    tokens = SimpleNamespace(prompt_tokens=200, completion_tokens=40) if usage else None
+    details = SimpleNamespace(cached_tokens=150, cache_write_tokens=None)
+    tokens = SimpleNamespace(prompt_tokens=200, completion_tokens=40, prompt_tokens_details=details) if usage else None
     return SimpleNamespace(choices=[SimpleNamespace(finish_reason=finish, message=message)], usage=tokens)
 
 
@@ -196,6 +198,8 @@ async def test_openai_usa_structured_outputs_estrito() -> None:
     create = Recorder(_gpt('{"ok": false}'))
     result = await OpenAIProvider(_openai(create)).generate("k", "gpt-6.2-sol", JSON, 5)
     assert result.data == {"ok": False} and (result.input_tokens, result.output_tokens) == (200, 40)
+    # `prompt_tokens` já conta o que veio do cache; a gravação só aparece nos modelos que cobram por ela.
+    assert (result.cache_read_tokens, result.cache_write_tokens) == (150, 0)
     sent = create.kwargs
     assert sent["response_format"]["json_schema"] == {"name": "resposta", "schema": SCHEMA, "strict": True}
     assert sent["messages"][0] == {"role": "system", "content": "Sistema"}
@@ -205,6 +209,14 @@ async def test_openai_usa_structured_outputs_estrito() -> None:
     assert (plain.text, plain.input_tokens, plain.data) == ("", 0, None)
     assert "response_format" not in create.kwargs
     assert [m["role"] for m in create.kwargs["messages"]] == ["system", "user", "assistant", "user"]
+    assert "prompt_cache_key" not in create.kwargs
+
+
+async def test_openai_envia_a_chave_de_cache() -> None:
+    """O cache da OpenAI é automático pelo prefixo; a chave agrupa as chamadas da mesma etapa e agente."""
+    create = Recorder(_gpt('{"ok": true}'))
+    await OpenAIProvider(_openai(create)).generate("k", "gpt-5.4-mini", replace(JSON, cache_key="abc123"), 5)
+    assert create.kwargs["prompt_cache_key"] == "abc123"
 
 
 @pytest.mark.parametrize(
@@ -239,7 +251,9 @@ async def test_openai_valida_chave() -> None:
 
 def _gemini_response(text: str, finish: genai_types.FinishReason | None = genai_types.FinishReason.STOP) -> Any:
     candidates = [SimpleNamespace(finish_reason=finish)] if finish is not None else []
-    usage = SimpleNamespace(prompt_token_count=80, candidates_token_count=10, thoughts_token_count=5)
+    usage = SimpleNamespace(
+        prompt_token_count=80, candidates_token_count=10, thoughts_token_count=5, cached_content_token_count=None
+    )
     return SimpleNamespace(candidates=candidates, text=text, usage_metadata=usage)
 
 
@@ -253,6 +267,7 @@ async def test_gemini_pede_json_com_schema() -> None:
     generate = Recorder(_gemini_response('{"ok": true}'))
     result = await GeminiProvider(_gemini(generate)).generate("k", "gemini-3.8-flash", JSON, 5)
     assert result.data == {"ok": True} and (result.input_tokens, result.output_tokens) == (80, 15)
+    assert (result.cache_read_tokens, result.cache_write_tokens) == (0, 0)
     config = generate.kwargs["config"]
     assert config.response_json_schema == SCHEMA and config.response_mime_type == "application/json"
     assert config.system_instruction == "Sistema"

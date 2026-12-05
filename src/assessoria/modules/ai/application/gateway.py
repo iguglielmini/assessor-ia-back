@@ -7,14 +7,19 @@
    modelo, tokens, latência, custo em reais), **sem o texto**.
 5. E o mesmo, também sem texto, vai para a telemetria (Langfuse, decisão 0015), que monta a linha
    do tempo de cada atendimento.
+
+Pedido que marca cache (`cache_system`, `cache_messages`) ganha a `cache_key` da sua etapa: o mesmo
+valor para todos os pedidos que começam igual (mesma empresa, etapa e assistente), para o provedor
+mandar para a mesma máquina que já tem o começo em cache.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 
@@ -35,12 +40,20 @@ class _Tokens:
     input_tokens: int
     output_tokens: int
     region: str | None
+    cache_read: int = 0
+    cache_write: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class _Attempt:
     model: ModelInfo
     is_fallback: bool
+
+
+def cache_key(ctx: CallContext) -> str:
+    """Chave de cache do começo do pedido: hash de empresa, etapa e assistente (sem expor nenhum id)."""
+    group = f"{ctx.company_id}:{ctx.stage.value}:{ctx.agent_id or '-'}"
+    return hashlib.sha256(group.encode()).hexdigest()[:32]
 
 
 def month_start(now: datetime) -> datetime:
@@ -65,9 +78,19 @@ class ModelGateway:
         self._timeout = timeout_seconds
 
     async def generate(self, ctx: CallContext, request: LlmRequest) -> LlmResult:
+        if (request.cache_system or request.cache_messages) and not request.cache_key:
+            request = replace(request, cache_key=cache_key(ctx))
+
         async def call(provider: LLMProvider, key: str, model: ModelInfo) -> tuple[LlmResult, _Tokens]:
             result = await provider.generate(key, model.id, request, self._timeout)
-            return result, _Tokens(result.input_tokens, result.output_tokens, result.region)
+            tokens = _Tokens(
+                result.input_tokens,
+                result.output_tokens,
+                result.region,
+                result.cache_read_tokens,
+                result.cache_write_tokens,
+            )
+            return result, tokens
 
         result, _ = await self._run(ctx, call)
         return result
@@ -130,9 +153,14 @@ class ModelGateway:
         model = attempt.model
         input_tokens = result.input_tokens if result else 0
         output_tokens = result.output_tokens if result else 0
+        cache_read = result.cache_read if result else 0
+        cache_write = result.cache_write if result else 0
         usd_brl = await self._rates.current()
-        cost_usd = model.cost_usd(input_tokens, output_tokens)
+        cost_usd = model.cost_usd(input_tokens, output_tokens, cache_read, cache_write)
         cost = (cost_usd * usd_brl).quantize(Decimal("0.000001"))
+        # Economia do cache: o que a mesma chamada custaria sem cache menos o que custou.
+        savings_usd = model.cost_usd(input_tokens, output_tokens) - cost_usd
+        savings = (savings_usd * usd_brl).quantize(Decimal("0.000001"))
         usage = LlmUsage(
             id=new_id("lu"),
             company_id=ctx.company_id,
@@ -152,6 +180,9 @@ class ModelGateway:
             agent_id=ctx.agent_id,
             region=(result.region if result else None) or catalog.DEFAULT_REGION[model.provider],
             error=error,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            cache_savings_brl=savings,
         )
         async with self._uow() as uow:
             await uow.usage.add(usage)
@@ -159,6 +190,8 @@ class ModelGateway:
         return CallOutcome(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
             cost_usd=cost_usd,
             cost_brl=cost,
             usd_brl=usd_brl,

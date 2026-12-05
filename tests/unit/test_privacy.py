@@ -120,6 +120,23 @@ def test_pedido_ja_citado_vira_o_mesmo_marcador_ate_solto() -> None:
     assert result.originals(PiiKind.PEDIDO) == {"[PEDIDO_1]": "784512", "[PEDIDO_2]": "999999"}
 
 
+@pytest.mark.parametrize(
+    "price",
+    [
+        "custa 1290 reais",
+        "sai por R$ 1290",
+        "o preço é 1290",
+        "R$1290 à vista",
+        "valor de 1290 no pix",
+        "fica 1290 real",
+    ],
+)
+def test_preco_igual_ao_numero_do_pedido_nao_e_escondido(price: str) -> None:
+    """O pedido vira marcador; o mesmo número como preço, depois, continua à vista do modelo."""
+    result = redactor.redact("meu pedido 1290", price, "e o 1290, chegou?")
+    assert result.texts == ("meu pedido [PEDIDO_1]", price, "e o [PEDIDO_1], chegou?")
+
+
 def test_marcador_de_um_valor_guardado_fora_do_texto() -> None:
     """O pedido do estado da conversa ganha o marcador do mesmo mapa (o mesmo, se já apareceu)."""
     result = redactor.redact("meu pedido 784512")

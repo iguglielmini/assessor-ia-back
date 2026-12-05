@@ -79,6 +79,9 @@ class AiConfigView:
     models: list[ModelView]
     stages: list[StageConfig]
     budget: Budget
+    #: Etapas cujo modelo principal já é o mais barato entre os provedores conectados: o rebaixamento
+    #: por orçamento não muda nada nelas (a tela avisa que só o alerta vale).
+    at_cheapest: frozenset[Stage] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +120,10 @@ class UsageView:
     by_day: list[tuple[date, dict[ProviderId, Decimal]]]
     by_stage: list[StageUsage]
     by_model: list[ModelUsage]
+    #: Cache do provedor no período: tokens lidos e gravados, e quanto economizou (em reais).
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_savings: Decimal = Decimal(0)
 
 
 class AiService:
@@ -264,6 +271,9 @@ class AiService:
             by_day=_by_day(current, first, span, tz),
             by_stage=_by_stage(current),
             by_model=_by_model(current),
+            cache_read_tokens=sum(r.cache_read_tokens for r in current),
+            cache_write_tokens=sum(r.cache_write_tokens for r in current),
+            cache_savings=sum((r.cache_savings_brl for r in current), Decimal(0)),
         )
 
     async def _view(self, uow: AiUnitOfWork, company_id: str) -> AiConfigView:
@@ -279,7 +289,8 @@ class AiService:
         profile = _profile(recent)
         usd_brl = await self._rates.current()
         models = [ModelView(m, _estimate(m, profile, usd_brl)) for m in catalog.MODELS]
-        return AiConfigView(providers, models, await _stages(uow, company_id), await _budget(uow, company_id))
+        stages = await _stages(uow, company_id)
+        return AiConfigView(providers, models, stages, await _budget(uow, company_id), _at_cheapest(stages, set(keys)))
 
 
 def _estimate(model: ModelInfo, profile: dict[Stage, tuple[float, float]], usd_brl: Decimal) -> Decimal:
@@ -289,9 +300,40 @@ def _estimate(model: ModelInfo, profile: dict[Stage, tuple[float, float]], usd_b
     return (usd * usd_brl).quantize(Decimal("0.01"))
 
 
+def _at_cheapest(stages: Sequence[StageConfig], connected: set[ProviderId]) -> frozenset[Stage]:
+    """Etapas em que o rebaixamento por orçamento não teria efeito: o principal já custa o mesmo que o
+    mais barato que o rebaixamento escolheria (`catalog.cheapest`, o mesmo do gateway)."""
+    out = set()
+    for config in stages:
+        cheap, chosen = catalog.cheapest(config.stage, connected), catalog.model(config.model_id)
+        if (
+            cheap is not None
+            and chosen is not None
+            and chosen.input_usd + chosen.output_usd <= cheap.input_usd + cheap.output_usd
+        ):
+            out.add(config.stage)
+    return frozenset(out)
+
+
 def _require(actor: Actor) -> None:
     if Permission.USAGE_VIEW not in actor.permissions:
         raise Forbidden()
+
+
+async def record_default_stages(uow_factory: AiUnitOfWorkFactory, company_id: str) -> list[Stage]:
+    """Grava, na criação da empresa, o padrão vigente de cada etapa (decisão 0016).
+
+    Depois disso, a escolha só muda quando alguém salvar na tela de IA: mudar `DEFAULT_STAGES` vale
+    só para as empresas criadas depois. Etapa já salva fica como está. Devolve as etapas gravadas.
+    Quem cria empresa (hoje, só o seed) chama isto logo depois de criar.
+    """
+    async with uow_factory() as uow:
+        saved = {s.stage for s in await uow.stages.list(company_id)}
+        missing = [stage for stage in Stage if stage not in saved]
+        for stage in missing:
+            await uow.stages.save(catalog.default_stage(company_id, stage))
+        await uow.commit()
+    return missing
 
 
 async def _stages(uow: AiUnitOfWork, company_id: str) -> list[StageConfig]:

@@ -24,7 +24,10 @@ class PublishedAgentsRuntime:
         reason = None
         if answer.handoff is HandoffKind.CUSTOMER_ASKED:
             reason = HandoffReason.CUSTOMER_REQUESTED
-        elif answer.handoff in (HandoffKind.RULES, HandoffKind.RULE_MATCH):
+        elif answer.handoff is HandoffKind.RULE_MATCH:
+            # Separado no Painel: a empresa vê quantas conversas as regras dela mandaram para a equipe.
+            reason = HandoffReason.RULE
+        elif answer.handoff is HandoffKind.RULES:
             reason = HandoffReason.OTHER
         elif answer.handoff is not None:
             reason = HandoffReason.NO_ANSWER

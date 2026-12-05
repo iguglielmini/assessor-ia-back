@@ -203,7 +203,7 @@ async def test_sem_chave_de_provedor_a_conversa_vai_para_a_fila(
     live: tuple[httpx.AsyncClient, ConversationStore, FakeProvider],
 ) -> None:
     client, chats, llm = live
-    llm.failing = {"claude-opus-5-5": "timeout", "gpt-6.2-sol": "timeout"}
+    llm.failing = {"claude-haiku-5-5": "timeout", "gpt-5.4-mini": "timeout"}
     token = (await client.post("/widget/wk_aurora_demo/sessions", json={"name": "Bia"})).json()["token"]
     sent = await client.post(
         "/widget/wk_aurora_demo/messages", json={"text": "Quanto custa?"}, headers={"Authorization": f"Bearer {token}"}

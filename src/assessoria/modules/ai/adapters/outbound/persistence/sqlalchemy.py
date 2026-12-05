@@ -155,6 +155,9 @@ class SqlUsageRepository:
                 is_fallback=usage.is_fallback,
                 error=usage.error,
                 cost_brl=usage.cost_brl,
+                cache_read_tokens=usage.cache_read_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                cache_savings_brl=usage.cache_savings_brl,
                 price_version=usage.price_version,
                 usd_brl=usage.usd_brl,
                 created_at=usage.created_at,
@@ -198,6 +201,9 @@ def _usage(r: LlmUsageRow) -> LlmUsage:
         agent_id=r.agent_id,
         region=r.region,
         error=r.error,
+        cache_read_tokens=r.cache_read_tokens,
+        cache_write_tokens=r.cache_write_tokens,
+        cache_savings_brl=r.cache_savings_brl,
     )
 
 

@@ -70,18 +70,18 @@ def gateway(telemetry: RecordingTelemetry, *connected: ProviderId) -> tuple[Mode
 async def test_cada_tentativa_vira_uma_chamada_com_tokens_e_custo() -> None:
     telemetry = RecordingTelemetry()
     models, providers = gateway(telemetry, ProviderId.ANTHROPIC, ProviderId.OPENAI)
-    providers[ProviderId.ANTHROPIC].failing["claude-opus-5-5"] = "timeout"
+    providers[ProviderId.ANTHROPIC].failing["claude-haiku-5-5"] = "timeout"
     await models.generate(CTX, REQUEST)
 
     (first, failed), (second, ok) = telemetry.calls
     assert (first.provider, first.model_id, first.is_fallback, first.context) == (
         "anthropic",
-        "claude-opus-5-5",
+        "claude-haiku-5-5",
         False,
         CTX,
     )
     assert failed is not None and (failed.error, failed.input_tokens, failed.cost_usd) == ("timeout", 0, Decimal(0))
-    assert (second.model_id, second.is_fallback) == ("gpt-6.2-sol", True)
+    assert (second.model_id, second.is_fallback) == ("gpt-5.4-mini", True)
     assert ok is not None and ok.error is None and ok.input_tokens > 0 and ok.region == "us"
     # O mesmo custo do llm_usage: em dólar, em reais e a cotação.
     assert ok.cost_brl == (ok.cost_usd * ok.usd_brl).quantize(Decimal("0.000001"))

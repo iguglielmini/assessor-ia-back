@@ -108,3 +108,33 @@ async def test_fluxo_completo_com_argon2(factory: object) -> None:
         assert (await c.post("/auth/logout")).status_code == 204
         assert (await c.get("/auth/me")).status_code == 401
     await container.close()
+
+
+async def test_migracao_grava_os_modelos_de_quem_nunca_salvou(factory: object) -> None:
+    """0009: a empresa que nunca salvou uma etapa ganha a linha com o modelo que usa hoje; a escolha
+    salva fica como está."""
+    assert URL
+    engine = make_engine(URL)
+    async with engine.begin() as conn:
+        await conn.execute(text("DELETE FROM ai_stages"))
+        await conn.execute(
+            text(
+                "INSERT INTO ai_stages (company_id, stage, model_id, fallback_model_id) "
+                "VALUES ('c_aurora', 'specialists', 'claude-opus-5-5', 'gpt-6.2-sol')"
+            )
+        )
+    _alembic("downgrade", "0008")
+    _alembic("upgrade", "head")
+    async with engine.begin() as conn:
+        rows = (
+            await conn.execute(
+                text("SELECT stage, model_id, fallback_model_id FROM ai_stages WHERE company_id = 'c_aurora'")
+            )
+        ).all()
+    await engine.dispose()
+    assert sorted(tuple(r) for r in rows) == [
+        ("embeddings", "text-embedding-3-small", None),
+        ("ocr", "claude-opus-5-5", None),
+        ("router", "claude-haiku-5-5", "gpt-5.4-mini"),
+        ("specialists", "claude-opus-5-5", "gpt-6.2-sol"),
+    ]

@@ -173,7 +173,7 @@ async def test_sugestao_recusa_o_que_nao_da_para_sugerir(
         await ready.agent_suggestions.suggest(actor(store), "x", [empty])
     assert no_docs.value.code == "no_documents"
 
-    llm.failing = {"claude-opus-5-5": "timeout", "gpt-6.2-sol": "timeout"}
+    llm.failing = {"claude-haiku-5-5": "timeout", "gpt-5.4-mini": "timeout"}
     with pytest.raises(InvalidInput) as offline:
         await ready.agent_suggestions.suggest(actor(store), "x", ["b_manual"])
     assert offline.value.code == "suggestion_unavailable"
@@ -362,10 +362,12 @@ async def test_ordem_do_prompt_historico_antes_dos_trechos(
         assert texts[2].startswith(CONTEXT_HEADER)
     assert "«" not in router.system and "trecho mais próximo nas bases dele" in router.messages[2].text
     assert "[1] " not in specialist.system and "[1] Tabela de preços" in specialist.messages[2].text
-    # Na revisão, o novo é a resposta proposta: os trechos vêm antes dela, depois da conversa.
+    # Na revisão, o novo é a resposta proposta: os trechos vêm no contexto, depois da conversa, e a
+    # resposta proposta por último.
     texts = [m.text for m in review.messages]
-    assert texts[:3] == [*said, "Tem desconto no Pix?"]
-    assert texts[3].startswith(CONTEXT_HEADER) and texts[4].startswith("Resposta proposta")
+    assert texts[:2] == said and texts[3] == "Tem desconto no Pix?"
+    assert texts[2].startswith(CONTEXT_HEADER) and "[1] Tabela de preços" in texts[2]
+    assert texts[4].startswith("Resposta proposta")
     assert "[1] " not in review.system
 
     # Outra pergunta para o mesmo assistente: o começo do pedido (system) não muda, só o contexto.

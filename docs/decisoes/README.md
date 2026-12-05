@@ -18,12 +18,13 @@ explica a mudança. Assim dá para entender o histórico.
 | [0007](0007-processamento-de-documentos-dentro-da-api.md) | Processamento de documentos em segundo plano dentro da API | Aceita |
 | [0008](0008-chaves-de-ia-por-empresa.md) | Chaves dos provedores de IA por empresa | Aceita |
 | [0009](0009-custo-em-reais-pela-ptax-do-dia.md) | Custo em reais pela PTAX de venda do dia | Aceita |
-| [0010](0010-modelos-padrao-e-catalogo.md) | Catálogo de modelos versionado e modelos padrão das etapas | Aceita |
+| [0010](0010-modelos-padrao-e-catalogo.md) | Catálogo de modelos versionado e modelos padrão das etapas | Aceita; etapas padrão substituídas pela 0016 |
 | [0011](0011-roteamento-pelo-conteudo-e-regras-de-conduta.md) | Recepção olha o conteúdo das bases; regras de conduta com revisão | Aceita |
 | [0012](0012-telegram-por-leitura-continua.md) | Telegram lido por `getUpdates` dentro da API, não por webhook | Aceita |
 | [0013](0013-whatsapp-por-webhook-com-resposta-em-segundo-plano.md) | WhatsApp pelo Sandbox do Twilio: webhook assinado, resposta em segundo plano, túnel | Aceita |
 | [0014](0014-avisos-de-transbordo-por-consulta-e-sem-conteudo.md) | Avisos de transbordo por consulta periódica, deduzidos do estado e sem conteúdo | Aceita |
 | [0015](0015-observabilidade-no-langfuse-so-com-metadados.md) | Observabilidade no Langfuse hospedado por nós, só com metadados | Aceita |
+| [0016](0016-padrao-rapido-e-economico-para-empresa-nova.md) | Padrão rápido e econômico para empresa nova; a tela de IA decide | Aceita |
 
 ## Modelo para uma decisão nova
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from functools import partial
 
 from assessoria.shared.domain.privacy import PiiKind, Redaction
 
@@ -24,6 +25,13 @@ _CARD = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
 _ORDER = re.compile(
     r"(?i)(\bpedidos?(?:\s+(?:n[º°o]|n\.|n[uú]mero|é|e|eh|era|o))*\s*[#:]?\s*)(\d{4,12})(?!\d)(?![/.,-]\d)"
 )
+#: Dinheiro em volta de um número solto: antes ("R$", "custa", "preço é", "valor de", "fica", "sai por")
+#: ou depois ("reais", "real"). O número igual ao de um pedido, nesse caso, é preço e não é escondido.
+_MONEY_BEFORE = re.compile(
+    r"(?i)(?:r\$|\bcustam?|\bpre[çc]os?|\bvalor(?:es)?|\bfica|\bficam|\bsai(?:em)?\s+por|\bpor)"
+    r"(?:\s+(?:de|é|e|eh|era|o|a|do|da))*\s*$"
+)
+_MONEY_AFTER = re.compile(r"(?i)^\s*(?:reais|real|conto)\b")
 _PHONE = re.compile(r"(?<![\d+])(?:\+?55[\s.-]?)?\(?\d{2}\)?[\s.-]?\d{4,5}[\s.-]?\d{4}(?!\d)")
 
 
@@ -91,6 +99,14 @@ _RULES: tuple[tuple[PiiKind, re.Pattern[str], Callable[[str], bool]], ...] = (
 )
 
 
+def _unless_money(match: re.Match[str], marker: str) -> str:
+    text = match.string
+    before, after = text[max(0, match.start() - 24) : match.start()], text[match.end() : match.end() + 12]
+    if _MONEY_BEFORE.search(before) or _MONEY_AFTER.match(after):
+        return match.group(0)
+    return marker
+
+
 class RegexPiiRedactor:
     def redact(self, *texts: str) -> Redaction:
         mapping: dict[str, str] = {}
@@ -119,9 +135,11 @@ class RegexPiiRedactor:
 
                 text = pattern.sub(swap, text)
             out.append(text)
-        # Pedido já reconhecido também é trocado quando aparece solto depois ("de novo, 784512").
+        # Pedido já reconhecido também é trocado quando aparece solto depois ("de novo, 784512"), menos
+        # quando o mesmo número é um preço ("custa 1290 reais"): preço não é dado pessoal.
         for (kind, value), marker in by_value.items():
             if kind is PiiKind.PEDIDO:
                 loose = re.compile(rf"(?<![\d/.,-]){re.escape(value)}(?!\d)(?![/.,-]\d)")
-                out = [loose.sub(marker, text) for text in out]
+                swap_loose = partial(_unless_money, marker=marker)
+                out = [loose.sub(swap_loose, text) for text in out]
         return Redaction(tuple(out), mapping)

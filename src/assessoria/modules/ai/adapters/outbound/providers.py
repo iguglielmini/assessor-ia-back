@@ -5,7 +5,9 @@
   (`fallbacks: "default"`); a reserva entre provedores é do `ModelGateway`. Cache explícito do começo
   do pedido (`cache_control`) quando o pedido marca até onde ele não muda (`cache_system`,
   `cache_messages`): no fim das regras e instruções e no fim do histórico.
-- OpenAI: Chat Completions com Structured Outputs (`response_format` com `json_schema` estrito).
+- OpenAI: Chat Completions com Structured Outputs (`response_format` com `json_schema` estrito). O cache
+  é automático pelo prefixo; `prompt_cache_key` (a `cache_key` do pedido) agrupa os pedidos que começam
+  igual, para caírem onde o começo já está em cache.
 - Gemini: `generate_content` com `response_json_schema`.
 
 Nenhum adaptador loga o conteúdo: só o código curto do erro sobe, como `ProviderFailure`.
@@ -102,9 +104,10 @@ _EPHEMERAL: dict[str, str] = {"type": "ephemeral"}
 def _anthropic_cached(request: LlmRequest, messages: list[BetaMessageParam]) -> str | list[Any]:
     """Marca o cache em dois pontos: fim da parte fixa do `system` e fim do histórico.
 
-    O `system` vira dois blocos: o fixo (regras e instruções), com `cache_control`, e o que muda (o
-    estado da conversa), sem. A última mensagem do histórico ganha o segundo `cache_control`, para a
-    próxima mensagem da mesma conversa reaproveitar regras, instruções, estado e histórico.
+    O `system` leva só a parte fixa (regras e instruções) e ganha o `cache_control`; se um pedido trouxer
+    algo depois de `cache_system`, isso vai num segundo bloco, sem. A última mensagem do histórico ganha o
+    segundo `cache_control`, para a próxima mensagem da mesma conversa reaproveitar regras, instruções e
+    histórico. O estado da conversa vem depois do histórico (mensagem de contexto) e não entra no cache.
     """
     fixed, rest = request.system[: request.cache_system], request.system[request.cache_system :]
     blocks: list[Any] = []
@@ -173,13 +176,15 @@ class AnthropicProvider:
         usage = response.usage
         return LlmResult(
             text=text,
-            # Tudo o que entrou, lido do cache ou não: o custo com o desconto do cache é pendência.
+            # Tudo o que entrou, lido do cache ou não; o gateway cobra cada parte pelo seu preço.
             input_tokens=usage.input_tokens
             + (usage.cache_read_input_tokens or 0)
             + (usage.cache_creation_input_tokens or 0),
             output_tokens=usage.output_tokens,
             data=_parse(text, request),
             region=usage.inference_geo,
+            cache_read_tokens=usage.cache_read_input_tokens or 0,
+            cache_write_tokens=usage.cache_creation_input_tokens or 0,
         )
 
     async def embed(self, key: str, model_id: str, texts: Sequence[str], time_limit: float) -> EmbedResult:
@@ -235,6 +240,8 @@ class OpenAIProvider:
                 "type": "json_schema",
                 "json_schema": {"name": "resposta", "schema": request.schema, "strict": True},
             }
+        if request.cache_key:
+            extra["prompt_cache_key"] = request.cache_key
         try:
             response = await _within(
                 time_limit,
@@ -254,11 +261,15 @@ class OpenAIProvider:
             raise ProviderFailure("truncated")
         text = choice.message.content or ""
         usage = response.usage
+        details = usage.prompt_tokens_details if usage else None
         return LlmResult(
             text=text,
+            # `prompt_tokens` já inclui o que veio do cache.
             input_tokens=usage.prompt_tokens if usage else 0,
             output_tokens=usage.completion_tokens if usage else 0,
             data=_parse(text, request),
+            cache_read_tokens=(details.cached_tokens or 0) if details else 0,
+            cache_write_tokens=(details.cache_write_tokens or 0) if details else 0,
         )
 
     async def embed(self, key: str, model_id: str, texts: Sequence[str], time_limit: float) -> EmbedResult:
@@ -341,9 +352,11 @@ class GeminiProvider:
         output_tokens = ((usage.candidates_token_count or 0) + (usage.thoughts_token_count or 0)) if usage else 0
         return LlmResult(
             text=text,
+            # `prompt_token_count` já inclui o que veio do cache implícito.
             input_tokens=(usage.prompt_token_count or 0) if usage else 0,
             output_tokens=output_tokens,
             data=_parse(text, request),
+            cache_read_tokens=(usage.cached_content_token_count or 0) if usage else 0,
         )
 
     async def embed(self, key: str, model_id: str, texts: Sequence[str], time_limit: float) -> EmbedResult:

@@ -63,9 +63,17 @@ class ModelInfo:
     #: Dólares por milhão de tokens.
     input_usd: Decimal
     output_usd: Decimal
+    #: Entrada lida do cache e gravada nele. Sem preço próprio, custa como entrada comum.
+    cache_read_usd: Decimal | None = None
+    cache_write_usd: Decimal | None = None
 
-    def cost_usd(self, input_tokens: int, output_tokens: int) -> Decimal:
-        return (self.input_usd * input_tokens + self.output_usd * output_tokens) / Decimal(1_000_000)
+    def cost_usd(self, input_tokens: int, output_tokens: int, cache_read: int = 0, cache_write: int = 0) -> Decimal:
+        """`input_tokens` é tudo o que entrou; a parte lida do cache e a gravada nele têm preço próprio."""
+        plain = max(input_tokens - cache_read - cache_write, 0)
+        read_usd = self.input_usd if self.cache_read_usd is None else self.cache_read_usd
+        write_usd = self.input_usd if self.cache_write_usd is None else self.cache_write_usd
+        total = self.input_usd * plain + read_usd * cache_read + write_usd * cache_write
+        return (total + self.output_usd * output_tokens) / Decimal(1_000_000)
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,3 +138,8 @@ class LlmUsage:
     region: str | None = None
     #: Código curto do erro (timeout, rate_limited, provider_error…), quando a chamada falhou.
     error: str | None = None
+    #: Parte de `input_tokens` lida do cache e gravada nele.
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    #: Quanto o cache economizou nesta chamada, em reais (negativo quando gravar custou mais que ler).
+    cache_savings_brl: Decimal = Decimal(0)

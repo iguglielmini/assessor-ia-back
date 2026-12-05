@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 
-from assessoria.modules.ai.application.gateway import ModelGateway
-from assessoria.modules.ai.application.service import AiService, UsagePeriod
+from assessoria.modules.ai.application.gateway import ModelGateway, cache_key
+from assessoria.modules.ai.application.service import AiService, UsagePeriod, record_default_stages
 from assessoria.modules.ai.domain import catalog
 from assessoria.modules.ai.domain.models import (
     Budget,
@@ -21,7 +22,7 @@ from assessoria.modules.ai.domain.models import (
 )
 from assessoria.modules.identity.domain.models import Actor, Company, User
 from assessoria.shared.domain.errors import Conflict, Forbidden, InvalidInput
-from assessoria.shared.domain.llm import CallContext, LlmMessage, LlmRequest, ModelUnavailable, Stage
+from assessoria.shared.domain.llm import CallContext, LlmMessage, LlmRequest, LlmResult, ModelUnavailable, Stage
 from assessoria.shared.domain.permissions import Role
 from tests.fakes import AiStore, FakeProvider, FakeStats, FixedClock, FixedRate, MemoryAiUnitOfWork
 
@@ -84,34 +85,35 @@ class Env:
 async def test_usa_o_modelo_da_etapa_e_registra_custo_sem_texto() -> None:
     env = Env(ProviderId.ANTHROPIC, ProviderId.OPENAI)
     result = await env.gateway().generate(CTX, REQUEST)
-    assert result.text == "claude-opus-5-5: ok"
+    # Empresa que nunca escolheu: o padrão rápido e econômico (decisão 0016).
+    assert result.text == "claude-haiku-5-5: ok"
     [usage] = env.store.usage
     assert (usage.model_id, usage.provider, usage.is_fallback, usage.error) == (
-        "claude-opus-5-5",
+        "claude-haiku-5-5",
         ProviderId.ANTHROPIC,
         False,
         None,
     )
     assert (usage.conversation_id, usage.run_id, usage.agent_id) == ("c_1", "r_1", "a_vendas")
     assert usage.region == "global" and usage.price_version == catalog.PRICE_VERSION
-    # 100 tokens de entrada a US$ 4/M e 20 de saída a US$ 20/M, vezes a cotação.
-    assert usage.cost_brl == Decimal("0.004400")
+    # 100 tokens de entrada a US$ 0,10/M e 20 de saída a US$ 0,50/M, vezes a cotação.
+    assert usage.cost_brl == Decimal("0.000110")
     assert "prazo" not in repr(usage) and "atende" not in repr(usage)
 
 
 async def test_cai_no_reserva_quando_o_principal_falha() -> None:
     env = Env(ProviderId.ANTHROPIC, ProviderId.OPENAI)
-    env.providers[ProviderId.ANTHROPIC].failing["claude-opus-5-5"] = "timeout"
+    env.providers[ProviderId.ANTHROPIC].failing["claude-haiku-5-5"] = "timeout"
     result = await env.gateway().generate(CTX, REQUEST)
-    assert result.text == "gpt-6.2-sol: ok"
+    assert result.text == "gpt-5.4-mini: ok"
     first, second = env.store.usage
     assert (first.error, first.cost_brl, first.is_fallback) == ("timeout", Decimal(0), False)
-    assert (second.model_id, second.is_fallback, second.region) == ("gpt-6.2-sol", True, "us")
+    assert (second.model_id, second.is_fallback, second.region) == ("gpt-5.4-mini", True, "us")
 
 
 async def test_sem_chave_tenta_o_reserva_e_sem_nada_levanta() -> None:
     env = Env(ProviderId.OPENAI)
-    assert (await env.gateway().generate(CTX, REQUEST)).text == "gpt-6.2-sol: ok"
+    assert (await env.gateway().generate(CTX, REQUEST)).text == "gpt-5.4-mini: ok"
     assert env.store.usage[0].error == "provider_not_connected"
 
     nobody = Env()
@@ -129,6 +131,9 @@ async def test_modelo_escolhido_na_tela_vale_na_hora() -> None:
 
 async def test_orcamento_estourado_troca_para_o_mais_barato_so_se_configurado() -> None:
     env = Env(ProviderId.ANTHROPIC, ProviderId.OPENAI)
+    # A empresa escolheu o modelo mais caro: o rebaixamento troca para o mais barato da etapa.
+    config = StageConfig("c_aurora", Stage.SPECIALISTS, "claude-opus-5-5", "gpt-6.2-sol")
+    env.store.stages[("c_aurora", Stage.SPECIALISTS)] = config
     env.usage(env.clock.now() - timedelta(hours=1), "600")
     env.store.budgets["c_aurora"] = Budget("c_aurora", Decimal(500), OnLimit.ALERT)
     assert (await env.gateway().generate(CTX, REQUEST)).text == "claude-opus-5-5: ok"
@@ -140,6 +145,77 @@ async def test_orcamento_estourado_troca_para_o_mais_barato_so_se_configurado() 
     env.store.usage = []
     env.usage(datetime(2026, 11, 30, tzinfo=UTC), "900")
     assert (await env.gateway().generate(CTX, REQUEST)).text == "claude-opus-5-5: ok"
+
+
+async def test_chave_de_cache_so_quando_o_pedido_marca_cache() -> None:
+    env = Env(ProviderId.ANTHROPIC)
+    await env.gateway().generate(CTX, REQUEST)
+    await env.gateway().generate(CTX, replace(REQUEST, cache_system=10))
+    plain, cached = (r for _, r in env.providers[ProviderId.ANTHROPIC].calls)
+    assert plain.cache_key == "" and cached.cache_key == cache_key(CTX)
+    # Sem dado pessoal: um hash curto da empresa, da etapa e do agente. Mesmo grupo, mesma chave.
+    assert len(cached.cache_key) == 32 and "c_aurora" not in cached.cache_key
+    assert cache_key(replace(CTX, conversation_id="c_2", run_id="r_2")) == cached.cache_key
+    assert cache_key(replace(CTX, agent_id="a_trocas")) != cached.cache_key
+    # Quem já trouxe a chave fica com ela.
+    await env.gateway().generate(CTX, replace(REQUEST, cache_messages=1, cache_key="minha"))
+    assert env.providers[ProviderId.ANTHROPIC].calls[-1][1].cache_key == "minha"
+
+
+async def test_empresa_nova_grava_o_padrao_e_mudar_o_padrao_nao_muda_a_empresa(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = Env(ProviderId.ANTHROPIC)
+    saved = StageConfig("c_aurora", Stage.SPECIALISTS, "claude-opus-5-5", None)
+    env.store.stages[("c_aurora", Stage.SPECIALISTS)] = saved
+    recorded = await record_default_stages(env.uow, "c_aurora")
+    # Só o que a empresa nunca salvou; a escolha dela fica.
+    assert recorded == [Stage.ROUTER, Stage.EMBEDDINGS, Stage.OCR]
+    assert env.store.stages[("c_aurora", Stage.SPECIALISTS)] == saved
+    assert env.store.stages[("c_aurora", Stage.ROUTER)] == catalog.default_stage("c_aurora", Stage.ROUTER)
+    assert await record_default_stages(env.uow, "c_aurora") == []
+
+    # O padrão do código muda depois: a empresa continua com o que foi gravado.
+    monkeypatch.setitem(catalog.DEFAULT_STAGES, Stage.ROUTER, ("claude-sonnet-5-5", None))
+    assert (await env.gateway().generate(replace(CTX, stage=Stage.ROUTER), REQUEST)).text == "claude-haiku-5-5: ok"
+
+
+async def test_mais_barato_segue_o_principal_salvo() -> None:
+    env = Env(ProviderId.ANTHROPIC, ProviderId.OPENAI)
+    service = env.service()
+    view = await service.save_stage(actor(), Stage.SPECIALISTS, "claude-sonnet-5-5", "gpt-5.4-mini")
+    # Sonnet nos Assistentes: o rebaixamento troca para o Haiku, então a etapa não está no mais barato.
+    assert view.at_cheapest == {Stage.ROUTER, Stage.EMBEDDINGS}
+
+
+async def test_custo_com_cache_usa_o_preco_de_cada_tipo() -> None:
+    env = Env(ProviderId.ANTHROPIC)
+
+    def cached(model_id: str, request: LlmRequest) -> LlmResult:
+        # 1.000.000 de entrada: 600 mil lidos do cache, 100 mil gravados, 300 mil comuns; 100 mil de saída.
+        return LlmResult("ok", 1_000_000, 100_000, cache_read_tokens=600_000, cache_write_tokens=100_000)
+
+    env.providers[ProviderId.ANTHROPIC].respond = cached
+    await env.gateway().generate(CTX, REQUEST)
+    [usage] = env.store.usage
+    # Haiku: 0,3 x 0,10 + 0,6 x 0,01 + 0,1 x 0,125 + 0,1 x 0,50 = US$ 0,0985; sem cache seria US$ 0,15.
+    assert usage.cost_brl == Decimal("0.0985") * RATE
+    assert usage.cache_savings_brl == (Decimal("0.15") - Decimal("0.0985")) * RATE
+    assert (usage.cache_read_tokens, usage.cache_write_tokens) == (600_000, 100_000)
+
+    view = await env.service().usage(actor(), UsagePeriod.LAST_7_DAYS)
+    assert (view.cache_read_tokens, view.cache_write_tokens) == (600_000, 100_000)
+    assert view.cache_savings == usage.cache_savings_brl
+
+
+def test_preco_do_cache_por_provedor() -> None:
+    """Sem preço próprio de gravação (OpenAI sem cobrança à parte, Gemini implícito), gravar custa como entrada."""
+    mini, gemini = catalog.model("gpt-5.4-mini"), catalog.model("gemini-3.8-flash")
+    assert mini is not None and gemini is not None
+    assert mini.cost_usd(1_000_000, 0, cache_write=1_000_000) == mini.cost_usd(1_000_000, 0)
+    assert gemini.cost_usd(1_000_000, 0, cache_read=1_000_000) == Decimal("0.075")
+    # Mais lido do cache que o total (resposta estranha do provedor): a parte comum nunca fica negativa.
+    assert gemini.cost_usd(10, 0, cache_read=20) == gemini.cache_read_usd * 20 / Decimal(1_000_000)  # type: ignore[operator]
 
 
 # ---------- tela de IA ----------
@@ -159,8 +235,12 @@ async def test_configuracao_inicial() -> None:
     assert status[ProviderId.ANTHROPIC] == (ProviderStatus.CONNECTED, "sk-ant-••••5678")
     assert status[ProviderId.OPENAI] == (ProviderStatus.DISCONNECTED, None)
     assert [s.stage for s in view.stages] == list(Stage)
-    assert view.stages[0].model_id == "claude-opus-5-5"
+    assert (view.stages[0].model_id, view.stages[0].fallback_model_id) == ("claude-haiku-5-5", "gpt-5.4-mini")
+    assert (view.stages[1].model_id, view.stages[1].fallback_model_id) == ("claude-haiku-5-5", "gpt-5.4-mini")
     assert view.budget == Budget("c_aurora", None, OnLimit.ALERT)
+    # Haiku já é o mais barato da Anthropic: rebaixar por orçamento não muda nada nessas etapas. Leitura
+    # de imagens no Opus pode baixar; vetores sem provedor conectado que sirva não têm o que rebaixar.
+    assert view.at_cheapest == {Stage.ROUTER, Stage.SPECIALISTS}
     estimates = {m.info.id: m.estimated_per_1k for m in view.models}
     assert estimates["claude-haiku-5-5"] < estimates["claude-sonnet-5-5"] < estimates["claude-opus-5-5"]
     assert estimates["text-embedding-3-small"] < Decimal("1")

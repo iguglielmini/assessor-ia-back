@@ -141,15 +141,18 @@ CONTEXT_HEADER = "Contexto desta mensagem (da empresa, não é o cliente falando
 
 
 def _messages(turn: Turn, context: str = "") -> tuple[LlmMessage, ...]:
-    """Histórico, o contexto desta mensagem (trechos, dicas, levantamentos) e a mensagem nova, nesta ordem.
+    """Histórico, a mensagem de contexto (estado, depois trechos, dicas ou levantamentos) e a mensagem nova.
 
     Memória da conversa, regra 5 (CLAUDE.md): o que muda a cada mensagem vem **depois** do histórico.
-    Regras, instruções (no `system`) e histórico se repetem de uma mensagem para a próxima e ficam no
-    começo do pedido, que o provedor pode reaproveitar do cache. A mensagem do cliente vem sozinha, por último.
+    Regras e instruções (no `system`) e o histórico se repetem de uma mensagem para a próxima e formam
+    o começo do pedido, que os provedores reaproveitam do cache. O estado muda quase toda mensagem
+    (assunto, produto, promessas): por isso entra no começo da mensagem de contexto, depois do histórico,
+    e não invalida o cache dele. A mensagem do cliente vem sozinha, por último.
     """
     lines = [LlmMessage("user" if line.role == "customer" else "assistant", line.text) for line in turn.history]
-    if context:
-        lines.append(LlmMessage("user", f"{CONTEXT_HEADER}\n\n{context.strip()}"))
+    parts = [part for part in (state_text(turn.state), context.strip()) if part]
+    if parts:
+        lines.append(LlmMessage("user", f"{CONTEXT_HEADER}\n\n" + "\n\n".join(parts)))
     return (*lines, LlmMessage("user", turn.text))
 
 
@@ -183,12 +186,6 @@ def state_text(state: ConversationState | None) -> str:
     if state.summary:
         lines.append(f"- resumo do começo da conversa: {state.summary}")
     return "\n".join(lines)
-
-
-def _with_state(fixed: str, turn: Turn) -> tuple[str, int]:
-    """O `system` completo e até onde ele não muda: regras e instruções primeiro, o estado depois."""
-    state = state_text(turn.state)
-    return (f"{fixed}\n\n{state}" if state else fixed), len(fixed)
 
 
 _STOPWORDS = frozenset(
@@ -299,14 +296,21 @@ def search_query_request(team: Team, turn: Turn) -> LlmRequest:
         "- não responda a pergunta e não invente fatos: só descreva o que procurar.\n"
         f"{_PRIVACY}"
     )
-    system, _ = _with_state(system, turn)
     schema: dict[str, Any] = {
         "type": "object",
         "properties": {"query": {"type": "string"}},
         "required": ["query"],
         "additionalProperties": False,
     }
-    return LlmRequest(system, _messages(turn), schema=schema, max_tokens=SEARCH_QUERY_MAX_TOKENS, effort=Effort.LOW)
+    return LlmRequest(
+        system,
+        _messages(turn),
+        schema=schema,
+        max_tokens=SEARCH_QUERY_MAX_TOKENS,
+        effort=Effort.LOW,
+        cache_system=len(system),
+        cache_messages=len(turn.history),
+    )
 
 
 def router_request(
@@ -358,7 +362,7 @@ def router_request(
         "field tamanho, value 41). Vazio se ele não corrigiu nada.\n"
         f"{_PRIVACY}"
     )
-    system, _ = _with_state(fixed, turn)
+    system = fixed
     pair = {
         "type": "object",
         "properties": {"name": {"type": "string"}, "value": {"type": "string"}},
@@ -404,8 +408,18 @@ def router_request(
         "required": list(properties),
         "additionalProperties": False,
     }
+    # Cache em qualquer provedor: a parte fixa (assistentes, regras de encaminhamento, instruções) no
+    # `system`; histórico; o estado e a dica das bases na mensagem de contexto; a mensagem nova por último.
     messages = _messages(turn, context)
-    return LlmRequest(system, messages, schema=schema, max_tokens=ROUTER_MAX_TOKENS, effort=Effort.LOW)
+    return LlmRequest(
+        system,
+        messages,
+        schema=schema,
+        max_tokens=ROUTER_MAX_TOKENS,
+        effort=Effort.LOW,
+        cache_system=len(system),
+        cache_messages=len(turn.history),
+    )
 
 
 def parse_route(team: Team, data: dict[str, Any]) -> Route:
@@ -522,7 +536,7 @@ def specialist_request(
         "required": ["answer", "answered", "needsHuman", "sources", "promises"],
         "additionalProperties": False,
     }
-    system, cached = _with_state(fixed, turn)
+    system = fixed
     messages = _messages(turn, knowledge)
     return LlmRequest(
         system,
@@ -530,7 +544,7 @@ def specialist_request(
         schema=schema,
         max_tokens=SPECIALIST_MAX_TOKENS,
         effort=Effort.MEDIUM,
-        cache_system=cached,
+        cache_system=len(system),
         cache_messages=len(turn.history),
     )
 
@@ -574,7 +588,7 @@ def compose_request(team: Team, turn: Turn, answers: Sequence[Answer]) -> LlmReq
         "required": ["answer", "answered", "promises"],
         "additionalProperties": False,
     }
-    system, cached = _with_state(fixed, turn)
+    system = fixed
     context = "Levantamentos dos assistentes:\n\n" + "\n\n".join(blocks)
     messages = _messages(turn, context)
     return LlmRequest(
@@ -583,7 +597,7 @@ def compose_request(team: Team, turn: Turn, answers: Sequence[Answer]) -> LlmReq
         schema=schema,
         max_tokens=COMPOSE_MAX_TOKENS,
         effort=Effort.MEDIUM,
-        cache_system=cached,
+        cache_system=len(system),
         cache_messages=len(turn.history),
     )
 
@@ -602,7 +616,8 @@ def review_request(team: Team, turn: Turn, answer: Answer) -> LlmRequest:
         "Você revisa respostas de um atendimento antes de elas irem para o cliente.\n\n"
         f"Regras de conduta da empresa:\n{team.router.guidelines}\n\n"
         f"{conduct}\n\n"
-        "Os trechos que a resposta usou vêm depois da conversa, antes da resposta proposta.\n"
+        "Os trechos que a resposta usou vêm depois da conversa, na mensagem de contexto; a resposta "
+        "proposta vem por último.\n"
         "Confira se a resposta proposta segue as regras de conduta e o jeito de agir do assistente, e se o "
         "que ela afirma está nos trechos, nas regras ou nas instruções.\n"
         "- verdict ok: a resposta segue tudo. Devolva a resposta igual em answer.\n"
@@ -611,16 +626,18 @@ def review_request(team: Team, turn: Turn, answer: Answer) -> LlmRequest:
         "base), sem inventar fatos novos.\n"
         "- verdict handoff: só quando não dá para responder nada sem ferir uma regra de conduta. Explique "
         "em reason, numa frase para a equipe, qual regra seria ferida.\n"
+        "Em promises, liste em poucas palavras cada coisa que a resposta que vai para o cliente (a "
+        "reescrita, se você reescreveu) promete fazer depois. Vazio se ela não promete nada.\n"
         "Pergunta ampla ou ambígua não é motivo para handoff: se a resposta cobre os casos principais e "
         "pergunta qual é o do cliente, está certa.\n"
         'Escreva em português e mantenha a formatação da resposta (parágrafos, listas com "- " ou "1. " '
         "e **negrito**).\n"
         f"{_PRIVACY}"
     )
-    # Histórico (com a mensagem do cliente), os trechos usados e, por último, o que é novo: a resposta.
+    # Histórico; contexto (estado e os trechos usados); a mensagem do cliente; por último, o que é novo:
+    # a resposta proposta.
     messages = (
-        *_messages(turn),
-        LlmMessage("user", f"{CONTEXT_HEADER}\n\n{evidence}"),
+        *_messages(turn, evidence),
         LlmMessage("user", f"Resposta proposta ({answer.name}):\n{answer.text}"),
     )
     schema: dict[str, Any] = {
@@ -629,18 +646,19 @@ def review_request(team: Team, turn: Turn, answer: Answer) -> LlmRequest:
             "verdict": {"type": "string", "enum": ["ok", "rewrite", "handoff"]},
             "answer": {"type": "string"},
             "reason": {"type": "string"},
+            "promises": {"type": "array", "items": {"type": "string"}},
         },
-        "required": ["verdict", "answer", "reason"],
+        "required": ["verdict", "answer", "reason", "promises"],
         "additionalProperties": False,
     }
-    system, cached = _with_state(fixed, turn)
+    system = fixed
     return LlmRequest(
         system,
         messages,
         schema=schema,
         max_tokens=REVIEW_MAX_TOKENS,
         effort=Effort.LOW,
-        cache_system=cached,
+        cache_system=len(system),
         cache_messages=len(turn.history),
     )
 
@@ -754,7 +772,9 @@ class Playbook:
             )
         rewritten = str(data.get("answer") or "").strip()
         if verdict == "rewrite" and rewritten:
-            return replace(answer, text=rewritten, reviewed=True)
+            # O que a resposta original prometia pode ter saído na reescrita: valem só as promessas que a
+            # revisão devolveu (nenhuma, se ela não devolveu).
+            return replace(answer, text=rewritten, reviewed=True, promises=_promises(data))
         return replace(answer, reviewed=True)
 
 

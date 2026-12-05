@@ -202,6 +202,9 @@ class InboxService:
     async def handoff(self, actor: Actor, conversation_id: str, request: HandoffRequest) -> ConversationDetailView:
         """Transbordo manual: o bot para de responder e a conversa vai para a fila ou para alguém."""
         _require(actor, Permission.CONVERSATIONS_HANDLE)
+        if request.reason is HandoffReason.RULE:
+            # "Regra de encaminhamento" conta as regras da Recepção no Painel: só o atendimento automático usa.
+            raise InvalidInput("Escolha outro motivo.", code="invalid_reason")
         note = (request.note or "").strip() or None
         if note and len(note) > MAX_NOTE_LENGTH:
             raise InvalidInput(f"Use até {MAX_NOTE_LENGTH} caracteres.", code="note_too_long")

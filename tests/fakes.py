@@ -771,7 +771,7 @@ def _review(request: LlmRequest) -> LlmResult:
     if "nunca prometa desconto" in rules and "desconto" in _plain(answer):
         data: dict[str, object] = {"verdict": "handoff", "answer": "", "reason": "prometeria um desconto"}
     elif "!!!" in answer:
-        data = {"verdict": "rewrite", "answer": answer.replace("!!!", "."), "reason": "tom exagerado"}
+        data = {"verdict": "rewrite", "answer": answer.replace("!!!", "."), "reason": "tom exagerado", "promises": []}
     else:
         data = {"verdict": "ok", "answer": answer, "reason": ""}
     return LlmResult(json.dumps(data, ensure_ascii=False), input_tokens=300, output_tokens=20, data=data)

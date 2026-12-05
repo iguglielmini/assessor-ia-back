@@ -1,6 +1,6 @@
 # 0010. Catálogo de modelos versionado e modelos padrão das etapas
 
-- Estado: Aceita
+- Estado: Aceita; as etapas padrão foram substituídas pela 0016
 - Data: 2026-12-01
 
 ## Contexto

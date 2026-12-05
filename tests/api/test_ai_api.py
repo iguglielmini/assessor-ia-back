@@ -16,7 +16,7 @@ Login = Callable[[str], Awaitable[httpx.Response]]
 CONFIG = {"providers", "models", "stages", "budget"}
 PROVIDER = {"id", "status", "keyMasked", "checkedAt", "errorMessage"}
 MODEL = {"id", "provider", "name", "stages", "tier", "estimatedPer1k"}
-STAGE = {"stage", "modelId", "fallbackModelId"}
+STAGE = {"stage", "modelId", "fallbackModelId", "atCheapest"}
 USAGE = {
     "period",
     "currency",
@@ -31,6 +31,7 @@ USAGE = {
     "byDay",
     "byStage",
     "byModel",
+    "cache",
 }
 BY_MODEL = {"modelId", "provider", "name", "calls", "inputTokens", "outputTokens", "cost", "fallbackCalls"}
 ANTHROPIC_KEY = "sk-ant-api03-chave-de-teste-Q7aT"
@@ -66,7 +67,12 @@ async def test_configuracao_no_formato_do_front(client: httpx.AsyncClient, login
     stage = await client.put(
         "/ai/stages/router", json={"stage": "router", "modelId": "claude-haiku-5-5", "fallbackModelId": None}
     )
-    assert stage.json()["stages"][0] == {"stage": "router", "modelId": "claude-haiku-5-5", "fallbackModelId": None}
+    assert stage.json()["stages"][0] == {
+        "stage": "router",
+        "modelId": "claude-haiku-5-5",
+        "fallbackModelId": None,
+        "atCheapest": True,
+    }
     mismatch = await client.put(
         "/ai/stages/ocr", json={"stage": "router", "modelId": "claude-haiku-5-5", "fallbackModelId": None}
     )
@@ -111,6 +117,7 @@ async def test_uso_no_formato_do_front(
     assert body["byDay"][-1] == {"date": "2026-12-01", "costs": {"openai": 0.0, "gemini": 0.0, "anthropic": 0.06}}
     assert [s["stage"] for s in body["byStage"]] == ["router", "specialists", "embeddings", "ocr"]
     assert set(body["byModel"][0]) == BY_MODEL
+    assert body["cache"] == {"readTokens": 0, "writeTokens": 0, "savings": 0.0}
     # As três conversas de demonstração começaram hoje; Larissa e Rafael foram transferidas.
     assert (body["conversations"], body["resolvedByAi"]) == (3, 1)
 

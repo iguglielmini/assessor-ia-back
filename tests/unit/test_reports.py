@@ -97,7 +97,7 @@ async def test_indicadores_da_semana(
     assert len(o.timeline) == 7 and o.timeline[-1].label == "ter 01" and o.timeline[0].label == "qua 25"
     assert (o.timeline[-1].bot_resolved, o.timeline[-1].handed_off) == (1, 2)
     reasons = {r.reason: (r.auto, r.manual) for r in o.handoff_reasons}
-    assert reasons["system_action"] == (1, 0) and reasons["complaint"] == (0, 1) and len(reasons) == 6
+    assert reasons["system_action"] == (1, 0) and reasons["complaint"] == (0, 1) and len(reasons) == 7
 
     agents = {a.id: a for a in o.agents}
     assert set(agents) == {"a_vendas", "a_trocas"}  # os ativos da versão no ar

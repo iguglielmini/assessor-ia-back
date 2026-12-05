@@ -43,6 +43,8 @@ class HandoffReason(StrEnum):
     COMPLAINT = "complaint"
     SYSTEM_ACTION = "system_action"
     NEGOTIATION = "negotiation"
+    #: Regra de encaminhamento da Recepção (`handoffRules.alwaysHuman`). Só o atendimento automático usa.
+    RULE = "rule"
     OTHER = "other"
 
 
@@ -53,6 +55,7 @@ HANDOFF_REASON_LABELS: dict[HandoffReason, str] = {
     HandoffReason.COMPLAINT: "Reclamação ou insatisfação",
     HandoffReason.SYSTEM_ACTION: "Precisa de ação no sistema",
     HandoffReason.NEGOTIATION: "Negociação ou exceção",
+    HandoffReason.RULE: "Regra de encaminhamento",
     HandoffReason.OTHER: "Outro",
 }
 

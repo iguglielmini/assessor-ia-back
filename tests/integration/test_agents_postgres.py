@@ -153,12 +153,12 @@ async def test_atendimento_completo_sem_texto_nos_registros(
     # A pergunta vira consulta de busca; a Recepção espia as bases de cada assistente com ela e
     # decide; Vendas busca nos documentos dela, responde e a resposta passa pela revisão.
     assert [(s[0], s[1]) for s in stages] == [
-        ("router", "claude-opus-5-5"),
+        ("router", "claude-haiku-5-5"),
         ("embeddings", "text-embedding-3-small"),
-        ("router", "claude-opus-5-5"),
+        ("router", "claude-haiku-5-5"),
         ("embeddings", "text-embedding-3-small"),
-        ("specialists", "claude-opus-5-5"),
-        ("specialists", "claude-opus-5-5"),
+        ("specialists", "claude-haiku-5-5"),
+        ("specialists", "claude-haiku-5-5"),
     ]
     assert all(s[2] is not None for s in stages)
     for dump in (usage, runs):

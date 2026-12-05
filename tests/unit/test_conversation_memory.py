@@ -14,12 +14,17 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from assessoria.modules.agents.application.playbook import (
+    CONTEXT_HEADER,
     RULE_MATCH_TEXT,
     STATE_HEADER,
+    Answer,
     Route,
+    compose_request,
     decide,
     parse_route,
+    review_request,
     router_request,
+    search_query_request,
     specialist_request,
     state_text,
 )
@@ -196,7 +201,7 @@ def test_estado_vai_e_volta_do_json_do_banco() -> None:
 # ---------- estado nos prompts ----------
 
 
-def test_estado_no_prompt_depois_das_instrucoes() -> None:
+def test_estado_no_prompt_depois_do_historico() -> None:
     state = ConversationState(
         topic=Topic("a_vendas", "Vendas"),
         product=TRILHA,
@@ -227,10 +232,57 @@ def test_estado_no_prompt_depois_das_instrucoes() -> None:
     team = Team(AURORA_ROUTER, (TeamMember("a_vendas", VENDAS),), 1)
     turn = Turn((TurnLine("customer", "oi"), TurnLine("assistant", "Olá")), "Quanto custa?", state)
     request = specialist_request(team, team.members[0], turn, [])
-    # Regras e instruções primeiro (parte fixa, com cache); o estado depois; o histórico nas mensagens.
-    assert request.system.endswith(text) and request.cache_system == request.system.index(f"\n\n{STATE_HEADER}")
+    # Ordem (regra 5): instruções fixas no system (com cache), histórico, estado no começo da mensagem de
+    # contexto, depois os trechos, e a mensagem nova por último.
+    assert STATE_HEADER not in request.system and request.cache_system == len(request.system)
     assert request.cache_messages == 2
-    assert STATE_HEADER in router_request(team, turn).system
+    texts = [m.text for m in request.messages]
+    assert texts[:2] == ["oi", "Olá"] and texts[-1] == "Quanto custa?"
+    no_passages = "Nenhum trecho dos documentos da empresa foi encontrado para esta pergunta."
+    assert texts[2] == f"{CONTEXT_HEADER}\n\n{text}\n\n{no_passages}"
+    # A Recepção, a busca, a junta e a revisão seguem a mesma ordem, qualquer que seja o provedor.
+    answer = Answer(team.members[0], "R$ 349,90.", answered=True, needs_human=False)
+    for other in (
+        router_request(team, turn),
+        search_query_request(team, turn),
+        compose_request(team, turn, [answer, answer]),
+        review_request(team, turn, answer),
+    ):
+        assert STATE_HEADER not in other.system and other.cache_system == len(other.system)
+        assert other.cache_messages == 2
+        assert other.messages[2].text.startswith(f"{CONTEXT_HEADER}\n\n{STATE_HEADER}")
+
+
+def test_prefixo_do_historico_nao_muda_quando_o_estado_muda() -> None:
+    """Duas mensagens seguidas, com o estado mudando entre elas (produto, correção, promessa): o começo
+    do pedido até o fim do histórico é idêntico, e é ele que os provedores reaproveitam do cache."""
+    team = Team(AURORA_ROUTER, (TeamMember("a_vendas", VENDAS),), 1)
+    history = (TurnLine("customer", "Quanto custa o Trilha Pro?"), TurnLine("assistant", "R$ 349,90."))
+    before = ConversationState(product=TRILHA)
+    after = apply(
+        before,
+        StateUpdate(corrections=(("tamanho", "41"),), promises=("confirmar o estoque",), by="Vendas"),
+        AT,
+    )
+    assert state_text(before) != state_text(after)
+    first = Turn(history, "Tem no 42?", before)
+    second = Turn((*history, TurnLine("customer", "Tem no 42?"), TurnLine("assistant", "Tem sim.")), "No 41.", after)
+
+    def prefix(request: LlmRequest) -> tuple[str, tuple[str, ...]]:
+        return request.system[: request.cache_system], tuple(m.text for m in request.messages[: request.cache_messages])
+
+    for build in (
+        lambda t: router_request(team, t),
+        lambda t: search_query_request(team, t),
+        lambda t: specialist_request(team, team.members[0], t, []),
+    ):
+        one, two = build(first), build(second)
+        system_one, history_one = prefix(one)
+        system_two, history_two = prefix(two)
+        # O system é o mesmo e o histórico da primeira é o começo do histórico da segunda.
+        assert system_one == system_two == one.system == two.system
+        assert history_two[: len(history_one)] == history_one
+        assert all(STATE_HEADER not in text for text in history_two)
 
 
 # ---------- regras de encaminhamento ----------
@@ -287,7 +339,7 @@ async def test_no_grafo_a_regra_nao_chama_assistente_e_vira_transbordo_na_conver
     await env.service.publish(actor())
     runtime = PublishedAgentsRuntime(env.service)
     reply = await runtime.reply(AgentInput("c_aurora", "c_1", (), "Vou acionar o Procon amanhã", EMPTY_STATE))
-    assert reply.handoff_reason is HandoffReason.OTHER
+    assert reply.handoff_reason is HandoffReason.RULE
     assert reply.handoff_note == f"Regra de encaminhamento: {RULES[0]}"
 
 
@@ -324,6 +376,37 @@ async def test_execucao_devolve_produto_assunto_e_promessas() -> None:
     env.model.respond = brain
     missed = await env.ask("Vocês vendem guarda-chuva?", version=SimulatorVersion.DRAFT)
     assert missed.memory.promises == ()
+
+
+@pytest.mark.parametrize(
+    ("review", "promises"),
+    [
+        # A revisão reescreveu e devolveu as promessas da resposta nova: valem essas.
+        (
+            {"verdict": "rewrite", "answer": "Sai por R$ 349,90.", "reason": "", "promises": ["ver o frete"]},
+            ("ver o frete",),
+        ),
+        # Reescreveu e não devolveu promessas: as da resposta original são descartadas.
+        ({"verdict": "rewrite", "answer": "Sai por R$ 349,90.", "reason": ""}, ()),
+        # Não reescreveu: a resposta é a mesma, com as promessas dela.
+        ({"verdict": "ok", "answer": "", "reason": ""}, ("avisar quando chegar o 41",)),
+    ],
+)
+async def test_revisao_que_reescreve_atualiza_as_promessas(
+    review: dict[str, object], promises: tuple[str, ...]
+) -> None:
+    def respond(model_id: str, request: LlmRequest) -> LlmResult:
+        if "verdict" in (request.schema or {}).get("properties", {}):
+            return LlmResult("{}", 1, 1, data=review)
+        result = brain(model_id, request)
+        if result.data is not None and "promises" in result.data and result.data.get("answered"):
+            return replace(result, data={**result.data, "promises": ["avisar quando chegar o 41"]})
+        return result
+
+    env = await Env().seeded()
+    env.model.respond = respond
+    result = await env.ask("Quanto custa o tênis Trilha Pro?")
+    assert result.memory.promises == promises
 
 
 # ---------- gravação pelo chat ----------

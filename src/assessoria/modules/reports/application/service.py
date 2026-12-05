@@ -27,7 +27,7 @@ from assessoria.shared.domain.privacy import PiiRedactor
 from .ports import ConversationFact, HandoffFact, Question, ReportsReader, RunFact
 
 #: Mesma ordem dos motivos no front (`handoffReasonSchema`).
-REASONS = ("no_answer", "customer_requested", "complaint", "system_action", "negotiation", "other")
+REASONS = ("no_answer", "customer_requested", "complaint", "system_action", "negotiation", "rule", "other")
 CHANNELS = ("whatsapp", "telegram", "internal")
 WEEKDAYS = ("seg", "ter", "qua", "qui", "sex", "sáb", "dom")
 TOP = 5
