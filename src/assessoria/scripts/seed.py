@@ -130,8 +130,13 @@ AURORA_CHAT = ChatSettings(
 )
 
 _T = tuple[Author, str, int, str | None, str | None]  # autor, texto, minutos atrás, quem da equipe, rótulo
-#: A mensagem de demonstração que era uma foto (decisão 0017): só o tipo e o tamanho, como no mock.
-_DEMO_MEDIA = {MEDIA_MARKERS[MediaKind.IMAGE]: Media(MediaKind.IMAGE, 184_320)}
+#: As mensagens de demonstração que eram arquivos, como no mock: uma foto (decisão 0017), só com o tipo e
+#: o tamanho, e um áudio transcrito (decisão 0018), com a duração; o texto é a transcrição.
+_DEMO_AUDIO = "Tudo bem, obrigada!"
+_DEMO_MEDIA = {
+    MEDIA_MARKERS[MediaKind.IMAGE]: Media(MediaKind.IMAGE, 184_320),
+    _DEMO_AUDIO: Media(MediaKind.AUDIO, 9_600, 3),
+}
 
 
 @dataclass(frozen=True)
@@ -204,7 +209,7 @@ def _demo_conversations(now: datetime) -> tuple[DemoConversation, ...]:
                     "Vendas v3",
                 ),
                 (Author.SYSTEM, "Transbordo automático · precisa de ação no sistema", 12, None, None),
-                (Author.CUSTOMER, "Tudo bem, obrigada!", 11, None, None),
+                (Author.CUSTOMER, _DEMO_AUDIO, 11, None, None),
             ),
             handoff=Handoff(
                 "h_larissa",

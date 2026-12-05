@@ -72,10 +72,15 @@ class ConversationSummaryOut(CamelModel):
 
 
 class MediaOut(CamelModel):
-    """Arquivo do cliente que não foi lido (decisão 0017): sem nome, endereço nem miniatura."""
+    """Arquivo do cliente que não foi lido (decisão 0017) ou áudio transcrito e descartado (decisão 0018):
+    sem nome, endereço, miniatura nem player."""
 
     kind: MediaKind
     size_bytes: int | None
+    #: Duração do áudio, em segundos. None nos outros tipos e quando o canal não informa.
+    duration_seconds: int | None
+    #: Áudio cujo `text` é a transcrição automática. False nos outros tipos e no áudio não transcrito.
+    transcribed: bool
 
 
 class MessageOut(CamelModel):
@@ -96,7 +101,14 @@ class MessageOut(CamelModel):
             created_at=m.created_at,
             author_name=m.author_name,
             agent_label=m.agent_label,
-            media=MediaOut(kind=m.media.kind, size_bytes=m.media.size_bytes) if m.media else None,
+            media=MediaOut(
+                kind=m.media.kind,
+                size_bytes=m.media.size_bytes,
+                duration_seconds=m.media.duration_seconds,
+                transcribed=m.transcribed,
+            )
+            if m.media
+            else None,
         )
 
 

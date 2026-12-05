@@ -332,6 +332,7 @@ class SqlMessageRepository:
                 created_at=message.created_at,
                 media_kind=message.media.kind.value if message.media else None,
                 media_size=message.media.size_bytes if message.media else None,
+                media_duration=message.media.duration_seconds if message.media else None,
             )
         )
         await self._db.flush()
@@ -347,7 +348,7 @@ class SqlMessageRepository:
             author_user_id=row.author_user_id,
             author_name=row.author_name,
             agent_label=row.agent_label,
-            media=Media(MediaKind(row.media_kind), row.media_size) if row.media_kind else None,
+            media=Media(MediaKind(row.media_kind), row.media_size, row.media_duration) if row.media_kind else None,
         )
 
 

@@ -158,6 +158,7 @@ class SqlUsageRepository:
                 cache_read_tokens=usage.cache_read_tokens,
                 cache_write_tokens=usage.cache_write_tokens,
                 cache_savings_brl=usage.cache_savings_brl,
+                audio_seconds=usage.audio_seconds,
                 price_version=usage.price_version,
                 usd_brl=usage.usd_brl,
                 created_at=usage.created_at,
@@ -204,6 +205,7 @@ def _usage(r: LlmUsageRow) -> LlmUsage:
         cache_read_tokens=r.cache_read_tokens,
         cache_write_tokens=r.cache_write_tokens,
         cache_savings_brl=r.cache_savings_brl,
+        audio_seconds=r.audio_seconds,
     )
 
 

@@ -39,6 +39,7 @@ from .modules.channels.adapters.outbound.polling import TelegramPolling
 from .modules.channels.adapters.outbound.sender import ChannelSender
 from .modules.channels.adapters.outbound.telegram_api import HttpTelegramApi
 from .modules.channels.adapters.outbound.twilio_api import HttpTwilioApi
+from .modules.channels.application.audio import AudioReception
 from .modules.channels.application.ports import ChannelsUnitOfWorkFactory, TelegramApi, TwilioApi
 from .modules.channels.application.service import ChannelsService
 from .modules.channels.application.telegram import TelegramPoller
@@ -231,7 +232,8 @@ def build_container(
         timedelta(days=settings.widget_session_ttl_days),
     )
     channels_inbox = ConversationsInbox(customer_chat)
-    telegram_poller = TelegramPoller(channels_uow, telegram_api, channels_inbox, clock)
+    audio_reception = AudioReception(models, channels_inbox)
+    telegram_poller = TelegramPoller(channels_uow, telegram_api, channels_inbox, clock, audio_reception)
     whatsapp_sender = WhatsappSender(twilio_api, settings.public_api_url)
     return Container(
         settings=settings,
@@ -252,7 +254,7 @@ def build_container(
         channels=ChannelsService(channels_uow, telegram_api, twilio_api, clock, settings.public_api_url),
         telegram_poller=telegram_poller,
         telegram_polling=TelegramPolling(telegram_poller),
-        whatsapp_inbound=WhatsappInbound(channels_uow, whatsapp_sender, channels_inbox, clock),
+        whatsapp_inbound=WhatsappInbound(channels_uow, whatsapp_sender, channels_inbox, clock, audio_reception),
         redactor=redactor,
         widget_limiter=SlidingWindowLimiter(settings.widget_rate_limit_per_minute, timedelta(minutes=1), clock),
         telemetry=telemetry,

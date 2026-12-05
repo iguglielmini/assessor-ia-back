@@ -28,11 +28,14 @@ from assessoria.shared.domain.ids import new_id
 from assessoria.shared.domain.ports import Clock
 
 from ..domain.models import MAX_JOINED, ChannelEvent, ChannelStatus, EventKind, WhatsappConnection
+from .audio import AudioReception
 from .media import media_result, media_summary
 from .ports import (
     ChannelsUnitOfWorkFactory,
     CustomerInbox,
+    DownloadFailed,
     MediaType,
+    ReceivedAudio,
     ReceivedMedia,
     TwilioApi,
     TwilioRefused,
@@ -110,7 +113,7 @@ def whatsapp_chunks(text: str) -> list[str]:
 
 
 def media_type(content_type: str) -> MediaType | None:
-    """O tipo pelo Content-Type que o Twilio informa. Áudio: None (será transcrito; por ora, pedimos texto)."""
+    """O tipo pelo Content-Type que o Twilio informa. Áudio: None (é transcrito, `audio_of`)."""
     mime = content_type.strip().lower()
     if mime.startswith("audio/"):
         return None
@@ -136,6 +139,19 @@ def media_of(params: Mapping[str, str]) -> tuple[tuple[ReceivedMedia, ...], tupl
         if kind is not None:
             media.append(ReceivedMedia(kind))
     return tuple(media), tuple(stored)
+
+
+def audio_of(params: Mapping[str, str]) -> ReceivedAudio | None:
+    """O primeiro áudio da mensagem, ainda não baixado: o tipo e os ids para baixar. O Twilio não
+    informa tamanho nem duração no webhook (a duração vem do arquivo ou do provedor de transcrição)."""
+    count = params.get("NumMedia", "0")
+    total = min(int(count), MAX_MEDIA) if count.isdigit() else 0
+    for i in range(total):
+        content_type = params.get(f"MediaContentType{i}", "")
+        match = _MEDIA_URL.search(params.get(f"MediaUrl{i}", ""))
+        if content_type.strip().lower().startswith("audio/") and match:
+            return ReceivedAudio(content_type, ref=(match.group(1), match.group(2)))
+    return None
 
 
 def refused_reason(code: int | None) -> str:
@@ -171,6 +187,13 @@ class WhatsappSender:
     async def delete_media(self, connection: WhatsappConnection, message_sid: str, media_sid: str) -> None:
         await self._api.delete_media(connection.account_sid, connection.auth_token, message_sid, media_sid)
 
+    async def download_media(
+        self, connection: WhatsappConnection, message_sid: str, media_sid: str, max_bytes: int
+    ) -> bytes:
+        return await self._api.download_media(
+            connection.account_sid, connection.auth_token, message_sid, media_sid, max_bytes
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class Delivery:
@@ -185,16 +208,24 @@ class Delivery:
     media: tuple[ReceivedMedia, ...] = ()
     #: (mensagem, mídia) de cada arquivo guardado no Twilio, inclusive áudio, para apagar depois.
     twilio_media: tuple[tuple[str, str], ...] = ()
+    #: Áudio (decisão 0018): baixado, transcrito e descartado. Só quando não há outra mídia.
+    audio: ReceivedAudio | None = None
 
 
 class WhatsappInbound:
     def __init__(
-        self, uow: ChannelsUnitOfWorkFactory, sender: WhatsappSender, inbox: CustomerInbox, clock: Clock
+        self,
+        uow: ChannelsUnitOfWorkFactory,
+        sender: WhatsappSender,
+        inbox: CustomerInbox,
+        clock: Clock,
+        audio: AudioReception,
     ) -> None:
         self._uow = uow
         self._sender = sender
         self._inbox = inbox
         self._clock = clock
+        self._audio_reception = audio
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
     async def accept(self, key: str, url: str, params: Mapping[str, str], received: str) -> Delivery | None:
@@ -223,7 +254,13 @@ class WhatsappInbound:
         if media and _FILENAME.match(text.strip()):
             text = ""
         return Delivery(
-            current, number, params.get("ProfileName", ""), text if text.strip() else None, media, twilio_media
+            current,
+            number,
+            params.get("ProfileName", ""),
+            text if text.strip() else None,
+            media,
+            twilio_media,
+            None if media else audio_of(params),
         )
 
     async def deliver(self, delivery: Delivery) -> None:
@@ -293,6 +330,8 @@ class WhatsappInbound:
         try:
             if delivery.media:
                 return await self._media(delivery)
+            if delivery.audio is not None:
+                return await self._audio(delivery, delivery.audio)
             if delivery.text is None:
                 await self._sender.send(connection, number, NOT_TEXT_REPLY)
                 return self._event(connection, EventKind.RECEIVED, "Mensagem sem texto pelo WhatsApp", "Pedimos texto")
@@ -341,6 +380,29 @@ class WhatsappInbound:
         for reply in inbound.replies:
             await self._sender.send(connection, number, reply)
         return self._event(connection, EventKind.RECEIVED, summary, media_result(delivery.text))
+
+    async def _audio(self, delivery: Delivery, audio: ReceivedAudio) -> ChannelEvent:
+        """Áudio (decisão 0018): baixado com as credenciais, transcrito, descartado e atendido como texto.
+        Depois, sai da conta do Twilio com as outras mídias (`deliver`)."""
+        connection, number = delivery.connection, delivery.number
+        message_sid, media_sid = audio.ref
+
+        async def download(max_bytes: int) -> bytes:
+            try:
+                return await self._sender.download_media(connection, message_sid, media_sid, max_bytes)
+            except (TwilioRejected, TwilioRefused, TwilioUnavailable):
+                raise DownloadFailed() from None
+
+        async def send(text: str) -> None:
+            await self._sender.send(connection, number, text)
+
+        outcome = await self._audio_reception.receive(
+            connection.company_id, WHATSAPP, number, delivery.name, audio, download, send
+        )
+        for reply in outcome.inbound.replies:
+            await self._sender.send(connection, number, reply)
+        kind = EventKind.REPLIED if outcome.result.startswith("Transcrito e respondido") else EventKind.RECEIVED
+        return self._event(connection, kind, "Áudio pelo WhatsApp", outcome.result)
 
     async def _mark_rejected(self, connection: WhatsappConnection) -> None:
         async with self._uow() as uow:

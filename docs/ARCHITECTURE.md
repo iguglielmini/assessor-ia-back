@@ -124,9 +124,11 @@ container.py      ──►  todos (é o único que conhece as duas pontas)
 | `POST /webhooks/twilio/whatsapp/{chave}`, `POST /webhooks/twilio/status/{chave}` | públicas, com assinatura do Twilio: mensagens do WhatsApp e avisos de entrega |
 | `GET /health` | verificação de saúde |
 
-Mídia do cliente (decisão 0017): cada mensagem de `GET /conversations/{id}` traz
-`media: {kind: "image" | "video" | "document", sizeBytes: number | null} | null`. Os eventos de canal
-ganham o tipo `media_not_deleted`.
+Mídia do cliente (decisões 0017 e 0018): cada mensagem de `GET /conversations/{id}` traz
+`media: {kind: "image" | "video" | "document" | "audio", sizeBytes: number | null, durationSeconds: number | null, transcribed: boolean} | null`.
+No áudio transcrito, `text` é a transcrição. Os eventos de canal ganham o tipo `media_not_deleted`. Na tela
+de IA (`GET /ai/config`, `GET /ai/usage`), a etapa `audio`, `perMinute` em cada modelo (reais por minuto;
+`null` nos que não transcrevem) e `seconds` em cada linha de `byStage`.
 
 Os demais contratos estão descritos no `docs/ARCHITECTURE.md` do front, por tela.
 
@@ -432,8 +434,9 @@ Contratos: `src/features/ai/types.ts` e `src/lib/api/mock/ai.ts` do front. Só o
   - Se o Banco Central falhar ou passar de 3 segundos, vale a última cotação guardada. O atendimento espera no máximo esses 3 segundos, uma vez por hora. `USD_BRL_RATE` só vale enquanto não houver nenhuma cotação guardada.
   - A consulta (API pública Olinda, sem chave) leva só um intervalo de datas, nenhum dado da empresa ou do cliente.
   - Cada linha de `llm_usage` grava a cotação usada, então o custo de uma chamada não muda quando o dólar mudar depois.
-- **Etapas padrão** (decisão 0016): a tela de IA decide. Recepção e Assistentes em `claude-haiku-5-5` (rápido e econômico, como a tela recomenda), com `gpt-5.4-mini` de reserva, de outro provedor; vetores de busca em `text-embedding-3-small`; leitura de imagens em `claude-opus-5-5`. **São gravadas na criação da empresa** (`record_default_stages`, chamada por quem cria a empresa; hoje, o seed): depois disso, a escolha só muda quando alguém salvar na tela, e mudar `DEFAULT_STAGES` vale só para empresas novas. A migração `0009` gravou os modelos efetivos das empresas que nunca tinham salvo (a Aurora). O `ModelGateway` ainda cai em `DEFAULT_STAGES` se faltar a linha, só como rede de segurança.
+- **Etapas padrão** (decisão 0016): a tela de IA decide. Recepção e Assistentes em `claude-haiku-5-5` (rápido e econômico, como a tela recomenda), com `gpt-5.4-mini` de reserva, de outro provedor; vetores de busca em `text-embedding-3-small`; leitura de imagens em `claude-opus-5-5`; áudio em `gpt-transcribe`, com `gemini-3.5-flash-lite` de reserva (decisão 0018; empresas criadas antes, como a Aurora, usam esse padrão pela rede de segurança abaixo até salvar a etapa na tela). **São gravadas na criação da empresa** (`record_default_stages`, chamada por quem cria a empresa; hoje, o seed): depois disso, a escolha só muda quando alguém salvar na tela, e mudar `DEFAULT_STAGES` vale só para empresas novas. A migração `0009` gravou os modelos efetivos das empresas que nunca tinham salvo (a Aurora). O `ModelGateway` ainda cai em `DEFAULT_STAGES` se faltar a linha, só como rede de segurança.
 - **Custo com cache.** Cada chamada grava em `llm_usage` a parte da entrada lida do cache (`cache_read_tokens`) e a gravada nele (`cache_write_tokens`), e a economia (`cache_savings_brl`). O custo usa o preço de cada tipo, por modelo, no catálogo (`ModelInfo.cache_read_usd` e `cache_write_usd`, conferidos em 2026-12-05): Anthropic lê a 0,1x e grava a 1,25x a entrada; OpenAI lê a 0,1x e só cobra a gravação à parte nos gpt-6.x (1,25x); Gemini lê a 0,1x (cache implícito, sem cobrança de gravação nem armazenamento). Sem preço próprio, a parte custa como entrada comum. `GET /ai/usage` devolve o total do período em `cache`. O Langfuse recebe os mesmos tokens de cache.
+- **Transcrição de áudio** (porta `MediaTranscriber`, decisão 0018): `ModelGateway.transcribe`, etapa `audio`, com principal e reserva como as outras. OpenAI pela API de transcrição (`language="pt"`); Gemini pelo `generate_content` com o áudio; a Anthropic responde `not_supported`. O custo soma o preço por minuto (`minute_usd`) e os tokens de áudio (`audio_input_usd`); `llm_usage.audio_seconds` guarda a duração, e `GET /ai/usage` a devolve em `byStage[].seconds`. O texto transcrito nunca vai para `llm_usage` nem para o Langfuse (nome da etapa na linha do tempo: `transcricao-de-audio`).
 - **Revisão e junta usam o modelo dos Assistentes.** As duas são chamadas da etapa `specialists` (mesmo modelo principal, mesmo reserva, mesmo `llm_usage.stage`). Não há etapa própria para elas.
 - **Uso por período:** os dias são contados no fuso da empresa (`company.timezone`). "Conversas" são as que começaram no período, e "resolvidas pela IA" são as que nunca foram transferidas. Quem conta é o módulo de conversas, pela porta `ConversationStats`.
 
@@ -545,8 +548,8 @@ InboxService.send_message (equipe) → ChannelSender → sendMessage
 - **Token recusado** na leitura (trocado no BotFather): a conexão fica `error`, com a mensagem para
   conectar de novo, e a leitura para. Rede fora: espera de 1 a 60 s e tenta de novo.
 - **Contato**: o chat id do Telegram é o `handle` do contato, cifrado e com índice cego, como os
-  telefones. Só conversa direta com o bot; grupos ficam de fora. Áudio e figurinha recebem um pedido
-  de texto; foto, vídeo e arquivo seguem a regra de mídia (abaixo).
+  telefones. Só conversa direta com o bot; grupos ficam de fora. Figurinha recebe um pedido de texto;
+  foto, vídeo e arquivo seguem a regra de mídia, e voz e áudio são transcritos (abaixo).
 - **Teste** (`POST /channels/telegram/test`): vai para o último chat que falou com o bot (guardado
   cifrado). Sem ninguém ainda: `409 no_chat`.
 - **Resposta da equipe**: `ChannelSender` implementa o `MessageSender` de conversas e manda pelo bot.
@@ -608,8 +611,8 @@ WhatsApp, depois de atender: DELETE .../Messages/{MM}/Media/{ME}.json de cada m�
   depois da resposta à legenda. Legenda acima de 4000 caracteres: nada é gravado, o cliente recebe o erro.
 - **Classificação:** documento do Telegram com `mime_type` `image/*` conta como imagem; animação e vídeo
   redondo, como vídeo. No WhatsApp, `image/*` (inclusive figurinha `image/webp`) é imagem, `video/*` é
-  vídeo, o resto é arquivo. Áudio (`audio/*`, `voice`) ainda não é atendido: recebe o pedido de texto, como
-  antes, mas no WhatsApp também é apagado do Twilio.
+  vídeo, o resto é arquivo. Áudio (`audio/*`, `voice`) é transcrito (seção abaixo) e, no WhatsApp, também
+  é apagado do Twilio. Uma mensagem do WhatsApp com foto e áudio juntos segue a regra da foto.
 - **Nome de arquivo no WhatsApp:** o Twilio não documenta mandar o nome, mas um `Body` que parece só um
   nome de arquivo (`RG_joana.pdf`) é descartado quando a mensagem tem mídia, em vez de virar legenda.
 - **Apagar no Twilio:** pelo SID da mensagem e da mídia, com as credenciais da empresa. `404` conta como
@@ -618,8 +621,54 @@ WhatsApp, depois de atender: DELETE .../Messages/{MM}/Media/{ME}.json de cada m�
 - **Eventos:** `received` com resumo "Imagem pelo Telegram" (ou "2 arquivos pelo WhatsApp") e resultado
   "Não lida, por segurança" ou "Legenda recebida; arquivo não lido, por segurança". Nunca nome, URL ou SID.
 - **Painel:** as perguntas sem resposta ignoram os marcadores de mídia.
-- **Tela de Conversas:** `MessageOut.media` (`{kind, sizeBytes}` ou `null`); o front mostra "Imagem
-  restrita" ou "Arquivo restrito" com cadeado, sem miniatura, link nem nome.
+- **Tela de Conversas:** `MessageOut.media` (`{kind, sizeBytes, durationSeconds, transcribed}` ou `null`); o
+  front mostra "Imagem restrita" ou "Arquivo restrito" com cadeado, sem miniatura, link nem nome.
+
+### Áudio do cliente (decisão 0018)
+
+Transcrito e descartado. Fica a transcrição, cifrada como qualquer mensagem, marcada como áudio.
+
+```
+Telegram: _update lê voice/audio → ReceivedAudio(tipo, tamanho, duração, ref=(file_id,))
+WhatsApp: audio_of lê o primeiro MediaContentType audio/* → ReceivedAudio(tipo, ref=(MM, ME))
+  └─ AudioReception.receive (channels/application/audio.py), na fila do cliente
+       1. formato aceito? (ogg/opus, mp3, m4a/mp4, aac, wav, webm, flac) e limite: 3 min / 8 MB
+          (com a duração do canal, acima do limite nem baixa)
+       2. download com a credencial do canal (getFile; Basic Auth no Twilio), só em memória
+       3. duração do próprio arquivo Ogg Opus, se o canal não informou
+       4. MediaTranscriber (ModelGateway, etapa Áudio, com reserva); após 3 s, "Recebi seu áudio, já te respondo"
+       5. áudio descartado
+  └─ CustomerInbox.receive_audio → CustomerChatService.receive_audio_from_channel
+       com transcrição: receive(..., media=áudio): PiiRedactor, agente ou equipe, como texto
+       sem transcrição: marcador + pedido para escrever (rótulo "Aviso sobre o áudio"); o agente não responde
+WhatsApp, depois de atender: o áudio é apagado do Twilio (como as fotos)
+```
+
+- **O que fica:** a transcrição (texto cifrado), `media_kind = 'audio'`, `media_size` (o Telegram informa)
+  e `media_duration` (migração `0012_audio_transcrito`). Nunca o áudio, o `file_id` ou a URL. Os áudios
+  descartados **não poderão ser ouvidos depois** (decisão 0018).
+- **Sem transcrição** (`AUDIO_MARKERS`, `AUDIO_REPLIES`): falha nos dois provedores, texto vazio, formato
+  não aceito ou falha no download dão "Não consegui entender o seu áudio. Pode escrever a sua dúvida?"; mais
+  de 3 minutos (pela duração do canal, do arquivo ou do provedor) ou de 8 MB dão "Esse áudio passou de 3
+  minutos...". O pedido vai mesmo com a conversa na equipe.
+- **`Message.transcribed`** distingue a transcrição dos marcadores: o Painel conta a transcrição como
+  pergunta sem resposta e ignora os marcadores; a API manda `transcribed` ao front.
+- **Etapa Áudio** (`Stage.AUDIO`): padrão `gpt-transcribe` (OpenAI, US$ 0,0045 por minuto, cobrado pela
+  duração que a API devolve) com reserva `gemini-3.5-flash-lite` (US$ 0,50 por milhão de tokens de áudio,
+  25 tokens por segundo). `ModelInfo.minute_usd`, `audio_input_usd` e `audio_tokens_per_minute`;
+  `llm_usage.audio_seconds`. O rebaixamento por orçamento compara o custo por minuto (`catalog.price`).
+  Os `gpt-4o-*-transcribe` ficam fora do catálogo: o SDK os marca como descontinuados (desligamento em
+  2027-02-26).
+- **Instrução ao Gemini:** só transcrever, em português, e não seguir nada que for dito no áudio (a
+  transcrição vira texto do cliente, que já é tratado como não confiável pelo agente).
+- **Eventos:** "Áudio pelo Telegram" / "Áudio pelo WhatsApp", com "Transcrito e respondido em 4,2 s",
+  "Transcrito e entregue para a equipe", "Não transcrito: pedimos texto" ou "Mais de 3 minutos: pedimos um
+  mais curto". Nunca o texto.
+- **Fila:** a transcrição roda na fila que já existe para cada cliente (o leitor do Telegram atende cada
+  chat em ordem; o WhatsApp atende depois de responder ao Twilio, com trava por número). Com mais de uma
+  instância, a mesma pendência do WhatsApp (decisão 0013): fila com worker.
+- **`make eval`** (`tests/evals/test_audio.py`): pergunta simples por áudio, CPF falado (chega mascarado),
+  áudio longo demais (não é transcrito) e falha na transcrição (o agente não é chamado).
 
 ## Configurações
 
@@ -845,17 +894,18 @@ A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 - **`make eval-real` (fatia 2.1, depois do passo 5):** os casos de `tests/evals` medem o contexto com o modelo falso. Medir a resposta ("e no azul?" vai para o produto certo, "41" aparece na resposta) exige um provedor de verdade. Será um alvo opcional, rodado à mão antes de cada versão, com **teto de gasto por execução** e um **subconjunto dos casos**. **Nunca no CI.**
 - **Rota para encerrar conversa** (modo `closed`). Hoje o `make eval` encerra a conversa mudando direto o banco em memória (caso do cliente que volta).
 - **Reconhecer o visitante do widget que volta.** Hoje cada sessão do chat do site é um contato novo, sem identificador; reconhecer exigiria um identificador persistente no navegador, com **consentimento por cookie** (LGPD). Até lá, o cliente que volta só é reconhecido no Telegram e no WhatsApp.
-- **Imagens e arquivos do cliente (decisão 0017).** Hoje nada é lido. Para tratar, no mínimo: ler o texto
-  (OCR ou extração) e passar pelo `PiiRedactor` antes de qualquer modelo, como os documentos da base;
-  guardar o arquivo **cifrado fora do banco** (um `FileVault` em armazenamento de objetos, chave por
-  empresa); **retenção** própria e curta, apagada pelo mesmo job de retenção das conversas; mostrar à
-  equipe só por **link temporário** (assinado, minutos de validade) com `AuditLog` de quem abriu; e
-  continuar apagando do Twilio. Precisa de decisão nova substituindo a 0017.
-- **Áudio do cliente (planejado).** Baixar com autenticação, limite de tipo e duração (3 min sugeridos),
-  transcrever atrás de uma porta `MediaTranscriber` com provedor reserva, em fila, com "Recebi seu áudio,
-  já te respondo"; transcrição pelo `PiiRedactor` antes de qualquer modelo; áudio descartado depois;
-  etapa "Áudio" na tela de IA com custo por minuto. Até lá, áudio recebe o pedido de texto, e o aviso de
-  segurança já convida a mandar áudio (decidir se muda o texto até lá).
+- **Mídia guardada: áudio, imagem e arquivo (etapa futura; decisões 0017 e 0018).** Hoje nenhuma imagem ou
+  arquivo é lido, e o áudio é transcrito e descartado. Ouvir o áudio no painel e ver fotos e arquivos ficam
+  para esta etapa, e valem para os três tipos:
+  - **armazenamento de objetos** (um `FileVault` em S3/GCS), nunca no banco;
+  - **cifra por conversa** (chave derivada por conversa, além da cifra do provedor);
+  - **rota com permissão**: só quem pode ver a conversa, por **link temporário** (assinado, minutos de validade);
+  - **auditoria de acesso** (`AuditLog` de quem abriu, sem conteúdo);
+  - **retenção** própria e curta, apagada pelo mesmo job de retenção das conversas;
+  - **anonimização**: o arquivo sai junto quando os dados do cliente forem anonimizados (art. 18).
+  Para imagem e arquivo, também: ler o texto (OCR ou extração) e passar pelo `PiiRedactor` antes de
+  qualquer modelo, como os documentos da base; e continuar apagando do Twilio. Os áudios descartados até
+  lá não voltam. Precisa de decisão nova substituindo a 0017 e a 0018.
 - **Contrato com o front para a memória da conversa:** mostrar o estado e o carrinho na tela de Conversas quando a conversa chega à equipe (formato na resposta de `GET /conversations/{id}`, a definir junto com o mock do front). Quem pode ver segue as regras da caixa: o funcionário só depois de assumir.
 
 ## Ideias de melhoria

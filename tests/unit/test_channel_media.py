@@ -97,7 +97,6 @@ TELEGRAM_UPDATES = [
     {"update_id": 4, "video": {"file_id": "BAAC-video", "file_name": "entrega.mp4", "file_size": 2_000_000}},
     {"update_id": 5, "animation": {"file_id": "CgAC"}, "document": {"file_id": "CgAC", "file_name": "gif.mp4"}},
     {"update_id": 6, "document": {"file_id": "BQAC-png", "file_name": "foto_cnh.png", "mime_type": "image/png"}},
-    {"update_id": 7, "voice": {"file_id": "AwAC-voz", "duration": 4}},
 ]
 
 
@@ -128,7 +127,6 @@ async def test_telegram_le_so_o_tipo_e_o_tamanho_sem_baixar() -> None:
         ((ReceivedMedia("video", 2_000_000),), None, None),
         ((ReceivedMedia("video"),), None, None),
         ((ReceivedMedia("image"),), None, None),  # foto mandada como arquivo
-        ((), None, None),  # áudio: fica para a transcrição
     ]
     dump = repr(updates)
     nowhere(FILE, dump)
@@ -161,8 +159,8 @@ async def test_telegram_foto_documento_e_video_viram_marcador_e_aviso(
     assert sent[0].startswith("Oi! Sou o ") and sent[1] == MEDIA_REFUSED_REPLY
     # 2: a legenda é respondida pelo agente, e o aviso vai junto.
     assert sent[3] == MEDIA_REFUSED_REPLY and sent[2] not in (MEDIA_REFUSED_REPLY, NOT_TEXT_REPLY)
-    # 3 a 6: só o aviso. 7 (áudio): por enquanto, pedimos texto.
-    assert sent[4:] == [MEDIA_REFUSED_REPLY] * 4 + [NOT_TEXT_REPLY]
+    # 3 a 6: só o aviso (o áudio tem os testes dele, em test_channel_audio.py).
+    assert sent[4:] == [MEDIA_REFUSED_REPLY] * 4
 
     messages = thread(chats, Channel.TELEGRAM, CHAT)
     customer = [(m.text, m.media) for m in messages if m.author is Author.CUSTOMER]
@@ -183,14 +181,13 @@ async def test_telegram_foto_documento_e_video_viram_marcador_e_aviso(
     assert MEDIA_MARKERS[MediaKind.IMAGE] in [m.text for m in agent.inputs[0].history]
 
     events = await container.channels.events(actor(store))
-    assert [(e.summary, e.result) for e in reversed(events[:7])] == [
+    assert [(e.summary, e.result) for e in reversed(events[:6])] == [
         ("Imagem pelo Telegram", NOT_READ),
         ("Imagem pelo Telegram", "Legenda recebida; arquivo não lido, por segurança"),
         ("Arquivo pelo Telegram", NOT_READ),
         ("Vídeo pelo Telegram", NOT_READ),
         ("Vídeo pelo Telegram", NOT_READ),
         ("Imagem pelo Telegram", NOT_READ),
-        ("Mensagem sem texto pelo Telegram", "Pedimos texto"),
     ]
 
     places = (
@@ -356,10 +353,10 @@ async def test_whatsapp_falha_ao_apagar_vira_evento_sem_quebrar(
         and "ME" + "0" * 32 not in caplog.text
     )
 
-    # Áudio (por enquanto pedimos texto) também é apagado.
+    # Áudio também é apagado, transcrito ou não (este nem chega a baixar: não está no Twilio falso).
     twilio.fail_delete = None
-    await deliver(container, key, message("SM9", None) | {"MediaUrl0": media_url(7)})
-    assert twilio.deleted_media == [(MESSAGE_SID, f"ME{7:032x}")]
+    await deliver(container, key, with_media("MM" + "9" * 32, ["audio/ogg"]))
+    assert twilio.deleted_media == [(MESSAGE_SID, f"ME{0:032x}")]
 
 
 async def test_cliente_http_apaga_a_midia_sem_baixar() -> None:
@@ -398,5 +395,9 @@ async def test_contrato_da_mensagem_com_midia(
     messages = (await client.get(f"/conversations/{conversation_id}")).json()["messages"]
     media = [m for m in messages if m["media"] is not None]
     assert [(m["author"], m["text"], m["media"]) for m in media] == [
-        ("customer", MEDIA_MARKERS[MediaKind.DOCUMENT], {"kind": "document", "sizeBytes": None})
+        (
+            "customer",
+            MEDIA_MARKERS[MediaKind.DOCUMENT],
+            {"kind": "document", "sizeBytes": None, "durationSeconds": None, "transcribed": False},
+        )
     ]

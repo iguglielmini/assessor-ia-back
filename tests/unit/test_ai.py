@@ -22,7 +22,15 @@ from assessoria.modules.ai.domain.models import (
 )
 from assessoria.modules.identity.domain.models import Actor, Company, User
 from assessoria.shared.domain.errors import Conflict, Forbidden, InvalidInput
-from assessoria.shared.domain.llm import CallContext, LlmMessage, LlmRequest, LlmResult, ModelUnavailable, Stage
+from assessoria.shared.domain.llm import (
+    AudioClip,
+    CallContext,
+    LlmMessage,
+    LlmRequest,
+    LlmResult,
+    ModelUnavailable,
+    Stage,
+)
 from assessoria.shared.domain.permissions import Role
 from tests.fakes import AiStore, FakeProvider, FakeStats, FixedClock, FixedRate, MemoryAiUnitOfWork
 
@@ -170,7 +178,7 @@ async def test_empresa_nova_grava_o_padrao_e_mudar_o_padrao_nao_muda_a_empresa(
     env.store.stages[("c_aurora", Stage.SPECIALISTS)] = saved
     recorded = await record_default_stages(env.uow, "c_aurora")
     # Só o que a empresa nunca salvou; a escolha dela fica.
-    assert recorded == [Stage.ROUTER, Stage.EMBEDDINGS, Stage.OCR]
+    assert recorded == [Stage.ROUTER, Stage.EMBEDDINGS, Stage.OCR, Stage.AUDIO]
     assert env.store.stages[("c_aurora", Stage.SPECIALISTS)] == saved
     assert env.store.stages[("c_aurora", Stage.ROUTER)] == catalog.default_stage("c_aurora", Stage.ROUTER)
     assert await record_default_stages(env.uow, "c_aurora") == []
@@ -185,7 +193,8 @@ async def test_mais_barato_segue_o_principal_salvo() -> None:
     service = env.service()
     view = await service.save_stage(actor(), Stage.SPECIALISTS, "claude-sonnet-5-5", "gpt-5.4-mini")
     # Sonnet nos Assistentes: o rebaixamento troca para o Haiku, então a etapa não está no mais barato.
-    assert view.at_cheapest == {Stage.ROUTER, Stage.EMBEDDINGS}
+    # No Áudio, sem o Gemini, o gpt-transcribe é o único (e por isso o mais barato).
+    assert view.at_cheapest == {Stage.ROUTER, Stage.EMBEDDINGS, Stage.AUDIO}
 
 
 async def test_custo_com_cache_usa_o_preco_de_cada_tipo() -> None:
@@ -291,6 +300,9 @@ async def test_nao_remove_chave_de_provedor_em_uso() -> None:
     with pytest.raises(Conflict) as in_use:
         await service.remove_key(actor(), ProviderId.OPENAI)  # é o reserva do roteador
     assert in_use.value.code == "provider_in_use"
+    with pytest.raises(Conflict):
+        await service.remove_key(actor(), ProviderId.GEMINI)  # é o reserva do Áudio (padrão)
+    await service.save_stage(actor(), Stage.AUDIO, "gpt-transcribe", None)
     view = await service.remove_key(actor(), ProviderId.GEMINI)
     assert next(p for p in view.providers if p.id is ProviderId.GEMINI).status is ProviderStatus.DISCONNECTED
 
@@ -352,3 +364,50 @@ async def test_uso_e_custo_por_periodo() -> None:
 
     thirty = await env.service().usage(actor(), UsagePeriod.LAST_30_DAYS)
     assert thirty.total_cost == Decimal("17.00") and len(thirty.by_day) == 30
+
+
+# ---------- etapa Áudio (decisão 0018) ----------
+
+
+async def test_transcricao_pelo_gateway_com_reserva_e_custo_por_minuto() -> None:
+    env = Env(ProviderId.OPENAI, ProviderId.GEMINI)
+    clip = AudioClip(b"voz", "audio/ogg", 90)
+    ctx = CallContext("c_aurora", Stage.AUDIO)
+    transcript = await env.gateway().transcribe(ctx, clip)
+    assert (transcript.text, transcript.seconds) == (env.providers[ProviderId.OPENAI].transcript, 90)
+    (usage,) = env.store.usage
+    # gpt-transcribe: US$ 0,0045 por minuto, 90 s.
+    assert (usage.model_id, usage.audio_seconds) == ("gpt-transcribe", 90)
+    assert usage.cost_brl == (Decimal("0.0045") * Decimal("1.5") * RATE).quantize(Decimal("0.000001"))
+    assert env.providers[ProviderId.OPENAI].transcript not in repr(env.store.usage)
+
+    env.providers[ProviderId.OPENAI].failing["gpt-transcribe"] = "timeout"
+    env.providers[ProviderId.GEMINI].failing["gemini-3.5-flash-lite"] = "provider_error"
+    with pytest.raises(ModelUnavailable):
+        await env.gateway().transcribe(ctx, clip)
+    assert [(u.model_id, u.error) for u in env.store.usage[1:]] == [
+        ("gpt-transcribe", "timeout"),
+        ("gemini-3.5-flash-lite", "provider_error"),
+    ]
+
+
+async def test_tela_de_ia_mostra_o_custo_por_minuto_e_os_segundos_de_audio() -> None:
+    env = Env(ProviderId.OPENAI, ProviderId.GEMINI)
+    view = await env.service().config(actor())
+    per_minute = {m.info.id: m.per_minute for m in view.models if m.per_minute is not None}
+    assert per_minute == {
+        "gpt-transcribe": (Decimal("0.0045") * RATE).quantize(Decimal("0.0001")),
+        # Gemini: 1.500 tokens de áudio a US$ 0,50 e 200 de texto a US$ 2,50, por milhão.
+        "gemini-3.5-flash-lite": (Decimal("0.00125") * RATE).quantize(Decimal("0.0001")),
+    }
+    audio = next(m for m in view.models if m.info.id == "gpt-transcribe")
+    # Um minuto a cada cinco conversas: 200 minutos por mil conversas.
+    assert audio.estimated_per_1k == (Decimal("0.0045") * 200 * RATE).quantize(Decimal("0.01"))
+    assert next(s for s in view.stages if s.stage is Stage.AUDIO).model_id == "gpt-transcribe"
+    # O mais barato da etapa Áudio é o Gemini (por minuto), então o padrão não está no mais barato.
+    assert Stage.AUDIO not in view.at_cheapest
+
+    env.usage(env.clock.now(), "0.02", stage=Stage.AUDIO, model_id="gpt-transcribe", audio_seconds=75)
+    usage = await env.service().usage(actor(), UsagePeriod.LAST_7_DAYS)
+    stages = {s.stage: s for s in usage.by_stage}
+    assert (stages[Stage.AUDIO].seconds, stages[Stage.SPECIALISTS].seconds) == (75, 0)

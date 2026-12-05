@@ -80,6 +80,8 @@ class LlmUsageRow(Base):
     cache_read_tokens: Mapped[int] = mapped_column(Integer, server_default="0")
     cache_write_tokens: Mapped[int] = mapped_column(Integer, server_default="0")
     cache_savings_brl: Mapped[Decimal] = mapped_column(Numeric(14, 6), server_default="0")
+    #: Segundos de áudio transcritos (etapa Áudio, decisão 0018). Nunca o texto nem o áudio.
+    audio_seconds: Mapped[int] = mapped_column(Integer, server_default="0")
     price_version: Mapped[str] = mapped_column(String(16))
     usd_brl: Mapped[Decimal] = mapped_column(Numeric(10, 5))
     created_at: Mapped[datetime] = mapped_column(UtcDateTime())

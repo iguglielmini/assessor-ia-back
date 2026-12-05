@@ -24,7 +24,15 @@ from datetime import datetime
 from decimal import Decimal
 
 from assessoria.shared.domain.ids import new_id
-from assessoria.shared.domain.llm import CallContext, Embeddings, LlmRequest, LlmResult, ModelUnavailable
+from assessoria.shared.domain.llm import (
+    AudioClip,
+    CallContext,
+    Embeddings,
+    LlmRequest,
+    LlmResult,
+    ModelUnavailable,
+    Transcript,
+)
 from assessoria.shared.domain.ports import Clock
 from assessoria.shared.domain.telemetry import CallOutcome, CallStart, NoTelemetry, Telemetry
 
@@ -42,6 +50,8 @@ class _Tokens:
     region: str | None
     cache_read: int = 0
     cache_write: int = 0
+    audio_tokens: int = 0
+    audio_seconds: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +113,25 @@ class ModelGateway:
         embeddings, _ = await self._run(ctx, call)
         return embeddings
 
+    async def transcribe(self, ctx: CallContext, clip: AudioClip) -> Transcript:
+        """Transcreve o áudio (etapa Áudio, decisão 0018). O texto volta só para quem pediu: o `llm_usage`
+        e a telemetria recebem a duração, os tokens e o custo."""
+
+        async def call(provider: LLMProvider, key: str, model: ModelInfo) -> tuple[Transcript, _Tokens]:
+            result = await provider.transcribe(key, model.id, clip, self._timeout)
+            seconds = round(result.seconds) if result.seconds is not None else clip.seconds
+            tokens = _Tokens(
+                result.input_tokens,
+                result.output_tokens,
+                result.region,
+                audio_tokens=result.audio_tokens,
+                audio_seconds=seconds or 0,
+            )
+            return Transcript(result.text.strip(), seconds), tokens
+
+        transcript, _ = await self._run(ctx, call)
+        return transcript
+
     async def _run[T](
         self, ctx: CallContext, call: Callable[[LLMProvider, str, ModelInfo], Awaitable[tuple[T, _Tokens]]]
     ) -> tuple[T, ModelInfo]:
@@ -155,11 +184,13 @@ class ModelGateway:
         output_tokens = result.output_tokens if result else 0
         cache_read = result.cache_read if result else 0
         cache_write = result.cache_write if result else 0
+        audio_tokens = result.audio_tokens if result else 0
         usd_brl = await self._rates.current()
-        cost_usd = model.cost_usd(input_tokens, output_tokens, cache_read, cache_write)
+        seconds = result.audio_seconds if result else 0
+        cost_usd = model.cost_usd(input_tokens, output_tokens, cache_read, cache_write, audio_tokens, seconds)
         cost = (cost_usd * usd_brl).quantize(Decimal("0.000001"))
         # Economia do cache: o que a mesma chamada custaria sem cache menos o que custou.
-        savings_usd = model.cost_usd(input_tokens, output_tokens) - cost_usd
+        savings_usd = model.cost_usd(input_tokens, output_tokens, 0, 0, audio_tokens, seconds) - cost_usd
         savings = (savings_usd * usd_brl).quantize(Decimal("0.000001"))
         usage = LlmUsage(
             id=new_id("lu"),
@@ -183,6 +214,7 @@ class ModelGateway:
             cache_read_tokens=cache_read,
             cache_write_tokens=cache_write,
             cache_savings_brl=savings,
+            audio_seconds=seconds,
         )
         async with self._uow() as uow:
             await uow.usage.add(usage)

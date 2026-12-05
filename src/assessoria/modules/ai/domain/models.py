@@ -51,6 +51,9 @@ PROVIDER_NAMES: dict[ProviderId, str] = {
     ProviderId.ANTHROPIC: "Claude",
 }
 MIN_KEY_LENGTH = 20
+#: Tokens de texto que um minuto de fala costuma render na transcrição (~150 palavras), para estimar o
+#: custo por minuto mostrado na tela de IA.
+TRANSCRIPT_TOKENS_PER_MINUTE = 200
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,14 +69,40 @@ class ModelInfo:
     #: Entrada lida do cache e gravada nele. Sem preço próprio, custa como entrada comum.
     cache_read_usd: Decimal | None = None
     cache_write_usd: Decimal | None = None
+    #: Etapa Áudio. Há dois jeitos de cobrar: por minuto de áudio (`minute_usd`, já com o texto que sai)
+    #: ou por token, com preço próprio para a entrada de áudio (`audio_input_usd`, por milhão) e
+    #: quantos tokens um minuto de áudio vira (`audio_tokens_per_minute`).
+    minute_usd: Decimal | None = None
+    audio_input_usd: Decimal | None = None
+    audio_tokens_per_minute: int = 0
 
-    def cost_usd(self, input_tokens: int, output_tokens: int, cache_read: int = 0, cache_write: int = 0) -> Decimal:
-        """`input_tokens` é tudo o que entrou; a parte lida do cache e a gravada nele têm preço próprio."""
-        plain = max(input_tokens - cache_read - cache_write, 0)
+    def cost_usd(
+        self,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read: int = 0,
+        cache_write: int = 0,
+        audio_tokens: int = 0,
+        audio_seconds: float = 0,
+    ) -> Decimal:
+        """`input_tokens` é tudo o que entrou; a parte lida do cache, a gravada nele e a de áudio têm preço
+        próprio. Modelo cobrado por minuto soma os segundos de áudio."""
+        plain = max(input_tokens - cache_read - cache_write - audio_tokens, 0)
         read_usd = self.input_usd if self.cache_read_usd is None else self.cache_read_usd
         write_usd = self.input_usd if self.cache_write_usd is None else self.cache_write_usd
-        total = self.input_usd * plain + read_usd * cache_read + write_usd * cache_write
-        return (total + self.output_usd * output_tokens) / Decimal(1_000_000)
+        audio_usd = self.input_usd if self.audio_input_usd is None else self.audio_input_usd
+        total = self.input_usd * plain + read_usd * cache_read + write_usd * cache_write + audio_usd * audio_tokens
+        by_minute = self.minute_usd * Decimal(str(audio_seconds)) / 60 if self.minute_usd is not None else Decimal(0)
+        return (total + self.output_usd * output_tokens) / Decimal(1_000_000) + by_minute
+
+    def per_minute_usd(self) -> Decimal | None:
+        """Custo estimado de transcrever um minuto de áudio. None: o modelo não transcreve."""
+        if self.minute_usd is not None:
+            return self.minute_usd
+        if self.audio_input_usd is None:
+            return None
+        audio = self.audio_tokens_per_minute
+        return self.cost_usd(audio, TRANSCRIPT_TOKENS_PER_MINUTE, audio_tokens=audio)
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,3 +172,5 @@ class LlmUsage:
     cache_write_tokens: int = 0
     #: Quanto o cache economizou nesta chamada, em reais (negativo quando gravar custou mais que ler).
     cache_savings_brl: Decimal = Decimal(0)
+    #: Duração do áudio transcrito (etapa Áudio), quando conhecida. Zero nas outras etapas.
+    audio_seconds: int = 0

@@ -71,6 +71,8 @@ class ModelView:
     info: ModelInfo
     #: Custo estimado por mil conversas, em reais.
     estimated_per_1k: Decimal
+    #: Custo estimado por minuto de áudio, em reais (só os modelos que transcrevem).
+    per_minute: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +92,8 @@ class StageUsage:
     calls: int
     tokens: int
     cost: Decimal
+    #: Segundos de áudio transcritos (só a etapa Áudio).
+    seconds: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,16 +292,26 @@ class AiService:
         recent = [r for r in await uow.usage.between(company_id, now - timedelta(days=30), now) if r.error is None]
         profile = _profile(recent)
         usd_brl = await self._rates.current()
-        models = [ModelView(m, _estimate(m, profile, usd_brl)) for m in catalog.MODELS]
+        models = [ModelView(m, _estimate(m, profile, usd_brl), _per_minute(m, usd_brl)) for m in catalog.MODELS]
         stages = await _stages(uow, company_id)
         return AiConfigView(providers, models, stages, await _budget(uow, company_id), _at_cheapest(stages, set(keys)))
 
 
 def _estimate(model: ModelInfo, profile: dict[Stage, tuple[float, float]], usd_brl: Decimal) -> Decimal:
     stage = Stage.SPECIALISTS if Stage.SPECIALISTS in model.stages else model.stages[0]
+    if stage is Stage.AUDIO:
+        # Minutos de áudio por conversa, pelo perfil típico (o mesmo da tabela de tokens).
+        calls, _, _ = catalog.TYPICAL_CONVERSATION[Stage.AUDIO]
+        usd = (model.per_minute_usd() or Decimal(0)) * Decimal(str(calls)) * 1000
+        return (usd * usd_brl).quantize(Decimal("0.01"))
     input_tokens, output_tokens = profile[stage]
     usd = model.cost_usd(round(input_tokens * 1000), round(output_tokens * 1000))
     return (usd * usd_brl).quantize(Decimal("0.01"))
+
+
+def _per_minute(model: ModelInfo, usd_brl: Decimal) -> Decimal | None:
+    usd = model.per_minute_usd()
+    return None if usd is None else (usd * usd_brl).quantize(Decimal("0.0001"))
 
 
 def _at_cheapest(stages: Sequence[StageConfig], connected: set[ProviderId]) -> frozenset[Stage]:
@@ -309,7 +323,7 @@ def _at_cheapest(stages: Sequence[StageConfig], connected: set[ProviderId]) -> f
         if (
             cheap is not None
             and chosen is not None
-            and chosen.input_usd + chosen.output_usd <= cheap.input_usd + cheap.output_usd
+            and catalog.price(chosen, config.stage) <= catalog.price(cheap, config.stage)
         ):
             out.add(config.stage)
     return frozenset(out)
@@ -383,7 +397,8 @@ def _by_stage(rows: Sequence[LlmUsage]) -> list[StageUsage]:
     for stage in Stage:
         of_stage = [r for r in rows if r.stage is stage]
         tokens = sum(r.input_tokens + r.output_tokens for r in of_stage)
-        result.append(StageUsage(stage, len(of_stage), tokens, _sum(of_stage)))
+        seconds = sum(r.audio_seconds for r in of_stage)
+        result.append(StageUsage(stage, len(of_stage), tokens, _sum(of_stage), seconds))
     return result
 
 

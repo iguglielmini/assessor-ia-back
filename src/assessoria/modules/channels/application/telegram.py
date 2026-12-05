@@ -24,10 +24,13 @@ from assessoria.shared.domain.ids import new_id
 from assessoria.shared.domain.ports import Clock
 
 from ..domain.models import ChannelEvent, ChannelStatus, EventKind, TelegramChat, TelegramConnection
+from .audio import AudioReception
 from .media import media_result, media_summary
 from .ports import (
     ChannelsUnitOfWorkFactory,
     CustomerInbox,
+    DownloadFailed,
+    ReceivedAudio,
     TelegramApi,
     TelegramRejected,
     TelegramUnavailable,
@@ -85,11 +88,19 @@ def _seconds(started: float) -> str:
 
 
 class TelegramPoller:
-    def __init__(self, uow: ChannelsUnitOfWorkFactory, api: TelegramApi, inbox: CustomerInbox, clock: Clock) -> None:
+    def __init__(
+        self,
+        uow: ChannelsUnitOfWorkFactory,
+        api: TelegramApi,
+        inbox: CustomerInbox,
+        clock: Clock,
+        audio: AudioReception,
+    ) -> None:
         self._uow = uow
         self._api = api
         self._inbox = inbox
         self._clock = clock
+        self._audio_reception = audio
 
     async def connected(self) -> Sequence[str]:
         async with self._uow() as uow:
@@ -145,6 +156,8 @@ class TelegramPoller:
         try:
             if update.media:
                 return await self._media(connection, chat_id, update)
+            if update.audio is not None:
+                return await self._audio(connection, chat_id, update, update.audio)
             if update.text is None or not update.text.strip():
                 await send_text(self._api, token, chat_id, NOT_TEXT_REPLY)
                 return self._event(connection, EventKind.RECEIVED, "Mensagem sem texto pelo Telegram", "Pedimos texto")
@@ -183,6 +196,30 @@ class TelegramPoller:
         for reply in inbound.replies:
             await send_text(self._api, connection.token, chat_id, reply)
         return self._event(connection, EventKind.RECEIVED, summary, media_result(update.caption))
+
+    async def _audio(
+        self, connection: TelegramConnection, chat_id: str, update: TelegramUpdate, audio: ReceivedAudio
+    ) -> ChannelEvent:
+        """Voz ou arquivo de áudio (decisão 0018): baixado, transcrito, descartado e atendido como texto."""
+        token = connection.token
+        (file_id,) = audio.ref
+
+        async def download(max_bytes: int) -> bytes:
+            try:
+                return await self._api.download_file(token, file_id, max_bytes)
+            except (TelegramUnavailable, TelegramRejected):
+                raise DownloadFailed() from None
+
+        async def send(text: str) -> None:
+            await send_text(self._api, token, chat_id, text)
+
+        outcome = await self._audio_reception.receive(
+            connection.company_id, TELEGRAM, chat_id, update.name, audio, download, send
+        )
+        for reply in outcome.inbound.replies:
+            await send_text(self._api, token, chat_id, reply)
+        kind = EventKind.REPLIED if outcome.result.startswith("Transcrito e respondido") else EventKind.RECEIVED
+        return self._event(connection, kind, "Áudio pelo Telegram", outcome.result)
 
     async def _try_send(self, token: str, chat_id: str, text: str) -> None:
         with contextlib.suppress(TelegramUnavailable, TelegramRejected):

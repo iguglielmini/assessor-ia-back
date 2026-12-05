@@ -61,7 +61,11 @@ reescreve para esta API sem o prefixo, então não há CORS.
 - Pronto: nenhuma foto, vídeo ou arquivo do cliente é lido, baixado, guardado ou mostrado (decisão 0017).
   Fica só tipo e tamanho (migração `0011_midia_restrita`), o histórico recebe um marcador fixo, a legenda é
   atendida como texto e o cliente recebe o aviso de segurança; no WhatsApp a mídia é apagada do Twilio.
-  Áudio ainda recebe o pedido de texto (transcrição planejada).
+- Pronto: áudio do cliente transcrito e descartado (decisão 0018): download com a credencial do canal, porta
+  `MediaTranscriber` no `ModelGateway` (etapa Áudio, `gpt-transcribe` com reserva no Gemini), limite de 3 minutos,
+  "Recebi seu áudio" quando demora, transcrição pelo `PiiRedactor` antes do agente; sem transcrição, pedido para
+  escrever e o agente não responde. Migração `0012_audio_transcrito`. Ouvir o áudio e ver fotos e arquivos no
+  painel ficam para a mídia guardada (pendência no `docs/ARCHITECTURE.md`).
 - Próximos (fatias verticais, cada uma termina com o front ligado sem mock):
   2.1. Memória da conversa (seção abaixo e `docs/ARCHITECTURE.md`): avaliação (`make eval`), ordem do prompt,
      estado estruturado, teto de tokens com resumo, cliente que volta e estado no transbordo. Vem antes das

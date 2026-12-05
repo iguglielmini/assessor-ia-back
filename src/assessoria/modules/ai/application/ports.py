@@ -9,7 +9,7 @@ from decimal import Decimal
 from types import TracebackType
 from typing import Protocol, Self
 
-from assessoria.shared.domain.llm import LlmRequest, LlmResult
+from assessoria.shared.domain.llm import AudioClip, LlmRequest, LlmResult
 
 from ..domain.models import Budget, ExchangeRate, LlmUsage, ProviderId, ProviderKey, StageConfig
 
@@ -28,6 +28,19 @@ class EmbedResult:
     input_tokens: int
 
 
+@dataclass(frozen=True, slots=True)
+class TranscriptionResult:
+    """O texto falado e o que a chamada consumiu. `audio_tokens` é a parte de `input_tokens` que era áudio;
+    `seconds`, a duração que o provedor cobrou (quem cobra por minuto informa)."""
+
+    text: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    audio_tokens: int = 0
+    seconds: float | None = None
+    region: str | None = None
+
+
 class KeyRejected(Exception):
     """O provedor recusou a chave (revogada, digitada errado ou sem permissão)."""
 
@@ -41,6 +54,11 @@ class LLMProvider(Protocol):
 
     async def embed(self, key: str, model_id: str, texts: Sequence[str], time_limit: float) -> EmbedResult:
         """Vetores de 1536 dimensões, um por texto. Levanta `ProviderFailure` em erro."""
+        ...
+
+    async def transcribe(self, key: str, model_id: str, clip: AudioClip, time_limit: float) -> TranscriptionResult:
+        """Texto falado no áudio, em português. Levanta `ProviderFailure` em erro, tempo esgotado ou se o
+        provedor não transcreve (Anthropic)."""
         ...
 
     async def check_key(self, key: str) -> None:

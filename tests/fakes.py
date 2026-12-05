@@ -22,9 +22,11 @@ from assessoria.modules.ai.application.ports import (
     KeyRejected,
     ProviderFailure,
     RateUnavailable,
+    TranscriptionResult,
 )
 from assessoria.modules.ai.domain.models import Budget, ExchangeRate, LlmUsage, ProviderId, ProviderKey, StageConfig
 from assessoria.modules.channels.application.ports import (
+    MediaTooLarge,
     TelegramBot,
     TelegramRejected,
     TelegramUnavailable,
@@ -68,6 +70,7 @@ from assessoria.modules.reports.application.ports import (
     RunFact,
 )
 from assessoria.shared.domain.llm import (
+    AudioClip,
     CallContext,
     Embeddings,
     LlmImage,
@@ -560,6 +563,10 @@ class FakeProvider:
         self.rejected_keys: set[str] = set()
         self.unreachable = False
         self.checked: list[str] = []
+        #: O que a transcrição devolve (decisão 0018) e os áudios que chegaram (modelo, tipo, segundos, bytes).
+        self.transcript = "Vocês têm o tênis Trilha Pro no 41?"
+        self.transcribe_delay = 0.0
+        self.heard: list[tuple[str, AudioClip]] = []
 
     async def generate(self, key: str, model_id: str, request: LlmRequest, time_limit: float) -> LlmResult:
         self.calls.append((model_id, request))
@@ -572,6 +579,16 @@ class FakeProvider:
         if model_id in self.failing:
             raise ProviderFailure(self.failing[model_id])
         return EmbedResult(tuple(fake_vector(t) for t in texts), sum(len(t) for t in texts) // 4)
+
+    async def transcribe(self, key: str, model_id: str, clip: AudioClip, time_limit: float) -> TranscriptionResult:
+        self.heard.append((model_id, clip))
+        if self.transcribe_delay:
+            await asyncio.sleep(self.transcribe_delay)
+        if model_id in self.failing:
+            raise ProviderFailure(self.failing[model_id])
+        if model_id == "gpt-transcribe":  # cobrado por minuto: informa a duração
+            return TranscriptionResult(self.transcript, seconds=float(clip.seconds or 30))
+        return TranscriptionResult(self.transcript, 1520, 40, 1500)
 
     async def check_key(self, key: str) -> None:
         self.checked.append(key)
@@ -1235,7 +1252,7 @@ class MemoryReportsReader:
                     for m in self._chats.messages.values()
                     if m.conversation_id == h.conversation_id
                     and m.author.value == "customer"
-                    and m.media is None
+                    and not m.is_marker
                     and m.created_at <= h.at
                 ),
                 key=lambda m: m.created_at,
@@ -1359,6 +1376,9 @@ class FakeTelegram:
         self.offsets: list[int] = []
         self.unavailable = False
         self.fail_send = False
+        #: Arquivos que dá para baixar (só áudio, decisão 0018), por file_id, e os pedidos de download.
+        self.files: dict[str, bytes] = {}
+        self.downloads: list[str] = []
 
     def message(self, update_id: int, chat_id: str, text: str | None, name: str = "Joana Lima") -> None:
         self.pending.append(TelegramUpdate(update_id, chat_id, name, text))
@@ -1390,6 +1410,15 @@ class FakeTelegram:
             raise TelegramUnavailable("blocked")
         self.sent.append((chat_id, html))
 
+    async def download_file(self, token: str, file_id: str, max_bytes: int) -> bytes:
+        self._check(token)
+        self.downloads.append(file_id)
+        if file_id not in self.files:
+            raise TelegramUnavailable("getFile 400")
+        if len(self.files[file_id]) > max_bytes:
+            raise MediaTooLarge()
+        return self.files[file_id]
+
 
 # Valores falsos que não têm o formato real (AC + 32 hexadecimais): o secret scanning do GitHub bloqueia.
 TWILIO_SID = "ACtestSidFalsoParaOsTestes00000000"
@@ -1405,8 +1434,11 @@ class FakeTwilio:
         self.unavailable = False
         #: Código de erro que o próximo envio recebe (ex.: 63016), como o Twilio responderia.
         self.refuse: int | None = None
-        #: (mensagem, mídia) apagadas da conta. Não há como baixar: o falso nem tem esse método.
+        #: (mensagem, mídia) apagadas da conta.
         self.deleted_media: list[tuple[str, str]] = []
+        #: Só áudio se baixa (decisão 0018): o conteúdo de cada (mensagem, mídia) e os pedidos de download.
+        self.media_files: dict[tuple[str, str], bytes] = {}
+        self.downloads: list[tuple[str, str]] = []
         #: O próximo pedido para apagar mídia falha assim (ex.: TwilioUnavailable("rede")).
         self.fail_delete: Exception | None = None
 
@@ -1432,6 +1464,18 @@ class FakeTwilio:
         if self.fail_delete is not None:
             raise self.fail_delete
         self.deleted_media.append((message_sid, media_sid))
+
+    async def download_media(
+        self, account_sid: str, auth_token: str, message_sid: str, media_sid: str, max_bytes: int
+    ) -> bytes:
+        self._check(account_sid, auth_token)
+        self.downloads.append((message_sid, media_sid))
+        data = self.media_files.get((message_sid, media_sid))
+        if data is None:
+            raise TwilioRejected("404")
+        if len(data) > max_bytes:
+            raise MediaTooLarge()
+        return data
 
 
 class RecordingTelemetry:

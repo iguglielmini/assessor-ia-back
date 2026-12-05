@@ -20,6 +20,8 @@ class Stage(StrEnum):
     SPECIALISTS = "specialists"
     EMBEDDINGS = "embeddings"
     OCR = "ocr"
+    #: Transcrição dos áudios do cliente (decisão 0018).
+    AUDIO = "audio"
 
 
 class Effort(StrEnum):
@@ -96,8 +98,39 @@ class Embeddings:
     model_id: str
 
 
+@dataclass(frozen=True, slots=True)
+class AudioClip:
+    """Um áudio do cliente, só em memória: é transcrito e descartado (decisão 0018). Nunca vai para log."""
+
+    data: bytes
+    #: Tipo do arquivo, já normalizado (`audio/ogg`, `audio/mpeg`...).
+    media_type: str
+    #: Duração, quando o canal informa ou dá para ler do arquivo.
+    seconds: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Transcript:
+    """O texto falado no áudio, **ainda sem redigir**: quem recebe passa pelo `PiiRedactor` antes de
+    qualquer modelo, como uma mensagem escrita."""
+
+    text: str
+    #: Duração que o provedor informou (ou a do áudio), em segundos.
+    seconds: int | None = None
+
+
 class ModelUnavailable(Exception):
     """Nenhum modelo da etapa respondeu (sem chave, provedor fora do ar, tempo esgotado)."""
+
+
+class MediaTranscriber(Protocol):
+    """Transcreve o áudio do cliente pelo modelo da etapa Áudio, com o reserva se o principal falhar.
+
+    Levanta `ModelUnavailable` quando nenhum dos dois respondeu. O texto não é registrado em lugar
+    nenhum (nem `llm_usage`, nem telemetria): só a duração e o custo.
+    """
+
+    async def transcribe(self, ctx: CallContext, clip: AudioClip) -> Transcript: ...
 
 
 class LanguageModel(Protocol):

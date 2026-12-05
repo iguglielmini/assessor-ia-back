@@ -15,7 +15,9 @@ from typing import Any
 import httpx
 
 from assessoria.modules.channels.application.ports import (
+    MediaTooLarge,
     MediaType,
+    ReceivedAudio,
     ReceivedMedia,
     TelegramBot,
     TelegramRejected,
@@ -64,6 +66,31 @@ class HttpTelegramApi:
             plain = html.unescape(_TAG.sub("", html_text))
             await self._call(token, "sendMessage", {"chat_id": chat_id, "text": plain})
 
+    async def download_file(self, token: str, file_id: str, max_bytes: int) -> bytes:
+        """`getFile` e o download, com o token na URL (nunca em log). Para no limite de tamanho."""
+        info = await self._call(token, "getFile", {"file_id": file_id})
+        if not isinstance(info, dict) or not isinstance(info.get("file_path"), str):
+            raise TelegramUnavailable("getFile: sem arquivo")
+        size = info.get("file_size")
+        if isinstance(size, int) and size > max_bytes:
+            raise MediaTooLarge()
+        url = f"{self._base_url}/file/bot{token}/{info['file_path']}"
+        data = bytearray()
+        try:
+            async with (
+                httpx.AsyncClient(transport=self._transport, timeout=self._timeout) as client,
+                client.stream("GET", url) as response,
+            ):
+                if response.status_code != 200:
+                    raise TelegramUnavailable(f"download: {response.status_code}")
+                async for chunk in response.aiter_bytes():
+                    data += chunk
+                    if len(data) > max_bytes:
+                        raise MediaTooLarge()
+        except httpx.HTTPError as error:
+            raise TelegramUnavailable(f"download: {type(error).__name__}") from None
+        return bytes(data)
+
     async def _call(self, token: str, method: str, payload: dict[str, Any], time_limit: float | None = None) -> Any:
         url = f"{self._base_url}/bot{token}/{method}"
         try:
@@ -109,7 +136,25 @@ def _update(item: dict[str, Any]) -> TelegramUpdate:
         text if isinstance(text, str) else None,
         media=_media(message),
         caption=caption if isinstance(caption, str) else None,
+        audio=_audio(message),
     )
+
+
+def _audio(message: dict[str, Any]) -> ReceivedAudio | None:
+    """Mensagem de voz ou arquivo de áudio (decisão 0018): tipo, tamanho, duração e o `file_id` para
+    baixar. O nome do arquivo e o título da música são ignorados."""
+    for field, default_type in (("voice", "audio/ogg"), ("audio", "audio/mpeg")):
+        item = message.get(field)
+        if not isinstance(item, dict) or not isinstance(item.get("file_id"), str):
+            continue
+        mime, size, duration = item.get("mime_type"), item.get("file_size"), item.get("duration")
+        return ReceivedAudio(
+            mime if isinstance(mime, str) else default_type,
+            size if isinstance(size, int) else None,
+            duration if isinstance(duration, int) else None,
+            (item["file_id"],),
+        )
+    return None
 
 
 #: Campos de arquivo do Telegram, na ordem de conferência (a animação também vem com "document").

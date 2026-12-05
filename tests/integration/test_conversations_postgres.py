@@ -295,3 +295,22 @@ async def test_midia_do_cliente_guarda_so_tipo_e_tamanho(db: Db) -> None:
     assert all(m.media is None for m in thread if m not in photos)
     raw = await db.all("SELECT media_kind, media_size, text_enc FROM messages WHERE media_kind IS NOT NULL")
     assert "'image', 184320" in raw and "enviou uma imagem" not in raw
+
+
+async def test_audio_do_cliente_guarda_a_transcricao_cifrada_e_a_duracao(db: Db) -> None:
+    """Decisão 0018: o áudio da Larissa (seed) volta como transcrição, com tamanho e duração; o texto fica
+    cifrado e o áudio em si não existe no banco."""
+    from assessoria.modules.conversations.domain.models import Media, MediaKind
+
+    async with db.uow() as uow:
+        thread = await uow.messages.thread("c_larissa")
+    (audio,) = [m for m in thread if m.media is not None]
+    assert (audio.text, audio.media, audio.transcribed) == (
+        "Tudo bem, obrigada!",
+        Media(MediaKind.AUDIO, 9_600, 3),
+        True,
+    )
+    raw = await db.all(
+        "SELECT media_kind, media_size, media_duration, text_enc FROM messages WHERE media_kind = 'audio'"
+    )
+    assert "'audio', 9600, 3" in raw and "obrigada" not in raw

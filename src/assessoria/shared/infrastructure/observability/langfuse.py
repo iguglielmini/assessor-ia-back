@@ -62,6 +62,7 @@ STAGE_NAMES = {
     Stage.SPECIALISTS: "assistentes",
     Stage.EMBEDDINGS: "vetores",
     Stage.OCR: "leitura-de-documento",
+    Stage.AUDIO: "transcricao-de-audio",
 }
 
 

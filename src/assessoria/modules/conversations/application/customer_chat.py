@@ -26,11 +26,15 @@ from assessoria.shared.domain.ports import Clock, TokenGenerator
 from assessoria.shared.domain.privacy import PiiKind, PiiRedactor
 
 from ..domain.models import (
+    AUDIO_MARKERS,
+    AUDIO_NOTICE_LABEL,
+    AUDIO_REPLIES,
     HANDOFF_REASON_LABELS,
     MAX_MESSAGE_LENGTH,
     MEDIA_MARKERS,
     MEDIA_NOTICE_LABEL,
     MEDIA_REFUSED_REPLY,
+    AudioProblem,
     Author,
     Channel,
     ChatSettings,
@@ -171,6 +175,42 @@ class CustomerChatService:
             await uow.commit()
         return created
 
+    async def receive_audio_from_channel(
+        self,
+        company_id: str,
+        channel: Channel,
+        handle: str,
+        name: str,
+        audio: Media,
+        transcript: str | None,
+        problem: AudioProblem | None = None,
+    ) -> list[Message]:
+        """Áudio pelo Telegram ou pelo WhatsApp (decisão 0018). O áudio já foi transcrito e descartado.
+
+        Com transcrição, ela é atendida como uma mensagem escrita: passa pelo `PiiRedactor` antes do agente
+        (o CPF falado chega mascarado) e fica cifrada no banco, marcada como áudio. Sem transcrição (falha
+        nos dois provedores, texto vazio, áudio longo demais), fica um marcador fixo, o cliente recebe o
+        pedido para escrever e **o agente não responde**.
+        """
+        text = (transcript or "").strip()
+        settings, contact = await self._channel_contact(company_id, channel, handle, name)
+        if text:
+            # Fala de mais de 4000 caracteres não cabe em 3 minutos; se vier, guarda o começo.
+            return await self.receive(settings, contact, text[:MAX_MESSAGE_LENGTH], media=audio)
+        problem = problem or AudioProblem.FAILED
+        stamp = Stamper(self._clock)
+        created: list[Message] = []
+        async with self._uow() as uow:
+            conversation, contact, _ = await self._open(uow, settings, contact, stamp, created)
+            marker = new_message(conversation, Author.CUSTOMER, AUDIO_MARKERS[problem], stamp.next(), media=audio)
+            conversation = await _post(uow, conversation, marker, created)
+            reply = new_message(
+                conversation, Author.BOT, AUDIO_REPLIES[problem], stamp.next(), agent_label=AUDIO_NOTICE_LABEL
+            )
+            await _post(uow, conversation, reply, created)
+            await uow.commit()
+        return created
+
     async def _channel_contact(
         self, company_id: str, channel: Channel, handle: str, name: str
     ) -> tuple[ChatSettings, Contact]:
@@ -192,8 +232,12 @@ class CustomerChatService:
                 await uow.commit()
         return settings, contact
 
-    async def receive(self, settings: ChatSettings, contact: Contact, text: str) -> list[Message]:
+    async def receive(
+        self, settings: ChatSettings, contact: Contact, text: str, media: Media | None = None
+    ) -> list[Message]:
         """Regra comum a todos os canais: grava a mensagem do cliente e, se a conversa está com o bot, responde.
+
+        `media` marca a mensagem que veio de um áudio (o texto é a transcrição).
 
         O agente roda **fora** de transação: ele pode levar segundos (modelo de linguagem). Primeiro a
         mensagem do cliente é gravada; depois o agente responde; por fim a resposta é gravada só se a
@@ -207,7 +251,7 @@ class CustomerChatService:
 
         stamp = Stamper(self._clock)
         async with self._uow() as uow:
-            incoming = await self._store_incoming(uow, settings, contact, text, stamp)
+            incoming = await self._store_incoming(uow, settings, contact, text, stamp, media)
             await uow.commit()
         if incoming.agent_input is None:
             return incoming.created
@@ -223,12 +267,18 @@ class CustomerChatService:
         return incoming.created + created
 
     async def _store_incoming(
-        self, uow: ConversationUnitOfWork, settings: ChatSettings, contact: Contact, text: str, stamp: Stamper
+        self,
+        uow: ConversationUnitOfWork,
+        settings: ChatSettings,
+        contact: Contact,
+        text: str,
+        stamp: Stamper,
+        media: Media | None = None,
     ) -> _Incoming:
         created: list[Message] = []
         conversation, contact, history = await self._open(uow, settings, contact, stamp, created)
         conversation = await _post(
-            uow, conversation, new_message(conversation, Author.CUSTOMER, text, stamp.next()), created
+            uow, conversation, new_message(conversation, Author.CUSTOMER, text, stamp.next(), media=media), created
         )
         if conversation.mode is not Mode.BOT:
             return _Incoming(conversation.id, created, None, None)  # com a equipe: a pessoa responde pela caixa

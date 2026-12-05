@@ -12,7 +12,12 @@ from typing import Any
 
 import httpx
 
-from assessoria.modules.channels.application.ports import TwilioRefused, TwilioRejected, TwilioUnavailable
+from assessoria.modules.channels.application.ports import (
+    MediaTooLarge,
+    TwilioRefused,
+    TwilioRejected,
+    TwilioUnavailable,
+)
 
 for _name in ("httpx", "httpcore"):
     logging.getLogger(_name).setLevel(logging.WARNING)
@@ -50,6 +55,33 @@ class HttpTwilioApi:
         # Só apaga, nunca baixa (decisão 0017). 404: já não existe, que é o que se queria.
         path = f"/Accounts/{account_sid}/Messages/{message_sid}/Media/{media_sid}.json"
         await self._call("DELETE", path, account_sid, auth_token, missing_ok=True)
+
+    async def download_media(
+        self, account_sid: str, auth_token: str, message_sid: str, media_sid: str, max_bytes: int
+    ) -> bytes:
+        """Só para áudio (decisão 0018). O Twilio redireciona para um endereço assinado; o httpx não leva a
+        autenticação para outro domínio. Para no limite de tamanho; nada da URL sai daqui."""
+        url = f"{self._base_url}/Accounts/{account_sid}/Messages/{message_sid}/Media/{media_sid}"
+        data = bytearray()
+        try:
+            async with (
+                httpx.AsyncClient(transport=self._transport, timeout=self._timeout, follow_redirects=True) as client,
+                client.stream("GET", url, auth=(account_sid, auth_token)) as response,
+            ):
+                if response.status_code in (401, 403, 404):
+                    raise TwilioRejected(str(response.status_code))
+                if response.status_code != 200:
+                    raise TwilioUnavailable(str(response.status_code))
+                length = response.headers.get("content-length", "")
+                if length.isdigit() and int(length) > max_bytes:
+                    raise MediaTooLarge()
+                async for chunk in response.aiter_bytes():
+                    data += chunk
+                    if len(data) > max_bytes:
+                        raise MediaTooLarge()
+        except httpx.HTTPError as error:
+            raise TwilioUnavailable(type(error).__name__) from None
+        return bytes(data)
 
     async def _call(
         self,

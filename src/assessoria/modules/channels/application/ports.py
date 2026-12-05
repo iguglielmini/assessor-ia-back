@@ -12,8 +12,10 @@ from ..domain.models import ChannelEvent, TelegramConnection, WhatsappConnection
 
 # ---------- mídia (decisão 0017) ----------
 
-#: Imagem, vídeo ou qualquer outro arquivo. Áudio não entra aqui: será transcrito (pendência).
+#: Imagem, vídeo ou qualquer outro arquivo. Áudio não entra aqui: é transcrito (decisão 0018).
 MediaType = Literal["image", "video", "document"]
+#: Por que um áudio não virou transcrição (o agente não responde): falhou ou passou do limite.
+AudioProblem = Literal["failed", "too_long"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +25,25 @@ class ReceivedMedia:
 
     kind: MediaType
     size_bytes: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReceivedAudio:
+    """Um áudio do cliente, ainda não baixado (decisão 0018). `ref` é o que o canal precisa para baixar:
+    no Telegram, o `file_id`; no Twilio, os ids da mensagem e da mídia. Nunca vai para log nem banco."""
+
+    media_type: str
+    size_bytes: int | None = None
+    seconds: int | None = None
+    ref: tuple[str, ...] = ()
+
+
+class MediaTooLarge(Exception):
+    """O arquivo passou do tamanho máximo: o download parou (ou nem começou)."""
+
+
+class DownloadFailed(Exception):
+    """Não deu para baixar o áudio (rede, credencial, arquivo que sumiu). Sem detalhe: nada de URL."""
 
 
 # ---------- Telegram ----------
@@ -46,6 +67,8 @@ class TelegramUpdate:
     #: Foto, vídeo ou documento (sem baixar). Vem com a legenda, se houver.
     media: tuple[ReceivedMedia, ...] = ()
     caption: str | None = None
+    #: Mensagem de voz ou arquivo de áudio: é baixado, transcrito e descartado (decisão 0018).
+    audio: ReceivedAudio | None = None
 
 
 class TelegramRejected(Exception):
@@ -66,6 +89,9 @@ class TelegramApi(Protocol):
 
     async def get_updates(self, token: str, offset: int, wait_seconds: int) -> list[TelegramUpdate]: ...
     async def send_message(self, token: str, chat_id: str, html: str) -> None: ...
+    async def download_file(self, token: str, file_id: str, max_bytes: int) -> bytes:
+        """Baixa um arquivo do cliente (só áudio, decisão 0018). `MediaTooLarge` acima de `max_bytes`."""
+        ...
 
 
 # ---------- Twilio (WhatsApp) ----------
@@ -101,6 +127,13 @@ class TwilioApi(Protocol):
         """Apaga da conta do Twilio a mídia de uma mensagem recebida (decisão 0017). Já apagada não é erro."""
         ...
 
+    async def download_media(
+        self, account_sid: str, auth_token: str, message_sid: str, media_sid: str, max_bytes: int
+    ) -> bytes:
+        """Baixa a mídia de uma mensagem recebida, com as credenciais (só áudio, decisão 0018).
+        `MediaTooLarge` acima de `max_bytes`."""
+        ...
+
 
 # ---------- conversas ----------
 
@@ -129,6 +162,20 @@ class CustomerInbox(Protocol):
         caption: str | None,
     ) -> Inbound:
         """Foto, vídeo ou arquivo: vira marcador no histórico, a legenda é atendida e vai o aviso de segurança."""
+        ...
+
+    async def receive_audio(
+        self,
+        company_id: str,
+        channel: str,
+        handle: str,
+        name: str,
+        audio: ReceivedAudio,
+        transcript: str | None,
+        problem: AudioProblem | None,
+    ) -> Inbound:
+        """Áudio já transcrito e descartado. Com transcrição, ela é atendida como texto; sem, fica um
+        marcador e o cliente recebe o pedido para escrever (o agente não responde)."""
         ...
 
 

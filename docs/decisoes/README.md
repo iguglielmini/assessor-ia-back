@@ -26,6 +26,7 @@ explica a mudança. Assim dá para entender o histórico.
 | [0015](0015-observabilidade-no-langfuse-so-com-metadados.md) | Observabilidade no Langfuse hospedado por nós, só com metadados | Aceita |
 | [0016](0016-padrao-rapido-e-economico-para-empresa-nova.md) | Padrão rápido e econômico para empresa nova; a tela de IA decide | Aceita |
 | [0017](0017-nenhuma-imagem-ou-arquivo-do-cliente.md) | Nenhuma imagem ou arquivo do cliente é lido, baixado, guardado ou mostrado | Aceita |
+| [0018](0018-audio-do-cliente-transcrito-e-descartado.md) | Áudio do cliente é transcrito e descartado; ouvir o áudio fica para a mídia guardada | Aceita |
 
 ## Modelo para uma decisão nova
 

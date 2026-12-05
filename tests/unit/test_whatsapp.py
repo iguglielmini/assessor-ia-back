@@ -60,11 +60,9 @@ async def setup(container: Container, store: MemoryStore) -> str:
 
 
 def message(sid: str, text: str | None = "Oi", phone: str = PHONE, name: str = "Joana Lima") -> dict[str, str]:
-    """Sem texto: um áudio (que, por enquanto, recebe o pedido de texto)."""
+    """Sem texto: uma mensagem sem texto nem mídia (localização, contato), que recebe o pedido de texto."""
     params = {"MessageSid": sid, "From": f"whatsapp:{phone}", "To": "whatsapp:+14155238886", "ProfileName": name}
-    params["NumMedia"] = "0" if text is not None else "1"
-    if text is None:
-        params["MediaContentType0"] = "audio/ogg"
+    params["NumMedia"] = "0"
     params["Body"] = text or ""
     return params
 

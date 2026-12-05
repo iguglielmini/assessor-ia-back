@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from assessoria.modules.channels.application.ports import Inbound, ReceivedMedia
+from assessoria.modules.channels.application.ports import AudioProblem, Inbound, ReceivedAudio, ReceivedMedia
 from assessoria.modules.conversations.application.customer_chat import CustomerChatService
+from assessoria.modules.conversations.domain import models as conversations
 from assessoria.modules.conversations.domain.models import Author, Channel, Media, MediaKind, Message
 
 
@@ -29,6 +30,29 @@ class ConversationsInbox:
         items = [Media(MediaKind(m.kind), m.size_bytes) for m in media]
         created = await self._chat.receive_media_from_channel(
             company_id, Channel(channel), handle, name, items, caption
+        )
+        return _inbound(created)
+
+    async def receive_audio(
+        self,
+        company_id: str,
+        channel: str,
+        handle: str,
+        name: str,
+        audio: ReceivedAudio,
+        transcript: str | None,
+        problem: AudioProblem | None,
+    ) -> Inbound:
+        # Só o tamanho e a duração: o `ref` (como baixar) não sai do módulo de canais.
+        media = Media(MediaKind.AUDIO, audio.size_bytes, audio.seconds)
+        created = await self._chat.receive_audio_from_channel(
+            company_id,
+            Channel(channel),
+            handle,
+            name,
+            media,
+            transcript,
+            conversations.AudioProblem(problem) if problem else None,
         )
         return _inbound(created)
 

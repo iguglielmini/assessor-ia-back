@@ -33,6 +33,8 @@ class ModelOut(CamelModel):
     tier: Tier
     #: O gerador de camelCase escreveria "estimatedPer1K"; o front usa "estimatedPer1k".
     estimated_per_1k: float = Field(alias="estimatedPer1k")
+    #: Custo por minuto de áudio, em reais, nos modelos que transcrevem (etapa Áudio). None nos outros.
+    per_minute: float | None
 
 
 class StageConfigOut(CamelModel):
@@ -75,6 +77,7 @@ class AiConfigOut(CamelModel):
                     stages=list(m.info.stages),
                     tier=m.info.tier,
                     estimated_per_1k=_money(m.estimated_per_1k),
+                    per_minute=float(m.per_minute) if m.per_minute is not None else None,
                 )
                 for m in view.models
             ],
@@ -125,6 +128,8 @@ class StageUsageOut(CamelModel):
     calls: int
     tokens: int
     cost: float
+    #: Segundos de áudio transcritos no período (só a etapa Áudio; zero nas outras).
+    seconds: int
 
 
 class ModelUsageOut(CamelModel):
@@ -186,7 +191,8 @@ class UsageOut(CamelModel):
             ),
             by_day=[DayOut(date=d, costs={p: _money(c) for p, c in costs.items()}) for d, costs in view.by_day],
             by_stage=[
-                StageUsageOut(stage=s.stage, calls=s.calls, tokens=s.tokens, cost=_money(s.cost)) for s in view.by_stage
+                StageUsageOut(stage=s.stage, calls=s.calls, tokens=s.tokens, cost=_money(s.cost), seconds=s.seconds)
+                for s in view.by_stage
             ],
             by_model=[
                 ModelUsageOut(

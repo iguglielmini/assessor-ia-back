@@ -12,12 +12,13 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 
 from assessoria.container import Container
+from assessoria.modules.channels.application.ports import ReceivedAudio, TelegramUpdate
 from assessoria.modules.conversations.domain.models import Author, Channel, Conversation, Handoff, Message, Mode
 from assessoria.modules.identity.domain.models import Actor
 from assessoria.shared.domain.ids import new_id
 from assessoria.shared.domain.llm import LlmRequest
 from assessoria.shared.domain.memory import ConversationState
-from tests.fakes import ConversationStore, FakeProvider, FixedClock, MemoryStore
+from tests.fakes import GOOD_TOKEN, ConversationStore, FakeProvider, FakeTelegram, FixedClock, MemoryStore
 
 WIDGET = "wk_aurora_demo"
 
@@ -108,13 +109,21 @@ class Customer:
 
 class EvalChat:
     def __init__(
-        self, container: Container, store: MemoryStore, chats: ConversationStore, llm: FakeProvider, clock: FixedClock
+        self,
+        container: Container,
+        store: MemoryStore,
+        chats: ConversationStore,
+        llm: FakeProvider,
+        clock: FixedClock,
+        telegram: FakeTelegram | None = None,
     ) -> None:
         self.container = container
         self.store = store
         self.chats = chats
         self.llm = llm
         self.clock = clock
+        self.bot = telegram or FakeTelegram()
+        self._update_id = 0
 
     async def customer(self, name: str = "Ana Lima") -> Customer:
         """Visitante do chat do site: cada sessão é um contato novo."""
@@ -126,6 +135,25 @@ class EvalChat:
         """Cliente do Telegram: volta a ser reconhecido pelo índice cego do chat id."""
         chat = self.container.customer_chat
         return Customer(self, lambda text: chat.receive_from_channel("c_aurora", Channel.TELEGRAM, chat_id, name, text))
+
+    async def speak(self, chat_id: str, transcript: str, seconds: int = 8, name: str = "Ana Lima") -> Turn:
+        """Uma nota de voz pelo Telegram, pelo caminho inteiro (decisão 0018): o leitor baixa o áudio, o
+        `ModelGateway` transcreve (o modelo falso devolve `transcript`) e o atendimento recebe o texto."""
+        admin = self.store.users["u_italo"]
+        if "c_aurora" not in await self.container.telegram_poller.connected():
+            await self.container.channels.connect_telegram(
+                Actor.of(admin, self.store.companies["c_aurora"]), GOOD_TOKEN
+            )
+        self._update_id += 1
+        file_id = f"voz-{self._update_id}"
+        self.bot.files[file_id] = b"OggS" + bytes(200)
+        self.llm.transcript = transcript
+        audio = ReceivedAudio("audio/ogg", 3200, seconds, (file_id,))
+        self.bot.pending = [TelegramUpdate(self._update_id, chat_id, name, None, audio=audio)]
+        before, calls = set(self.chats.messages), len(self.llm.calls)
+        await self.container.telegram_poller.poll("c_aurora", 0)
+        created = sorted((m for k, m in self.chats.messages.items() if k not in before), key=lambda m: m.created_at)
+        return Turn(tuple(created), tuple(r for _, r in self.llm.calls[calls:]))
 
     def manager(self) -> Actor:
         user = self.store.users["u_marina"]

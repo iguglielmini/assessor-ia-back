@@ -19,7 +19,7 @@ import pytest
 
 from assessoria.container import Container
 from assessoria.modules.ai.domain.models import ProviderId, ProviderKey
-from tests.fakes import AiStore, ConversationStore, FakeProvider, FixedClock, MemoryStore
+from tests.fakes import AiStore, ConversationStore, FakeProvider, FakeTelegram, FixedClock, MemoryStore
 
 from .harness import EvalChat
 
@@ -52,12 +52,13 @@ async def chat(
     llm: FakeProvider,
     clock: FixedClock,
     ai_store: AiStore,
+    telegram: FakeTelegram,
 ) -> EvalChat:
     for provider in (ProviderId.ANTHROPIC, ProviderId.OPENAI):
         ai_store.keys[("c_aurora", provider)] = ProviderKey("c_aurora", provider, "sk-x", clock.now())
     await container.start()
     await container.knowledge_queue.drain()
-    env = EvalChat(container, store, chats, llm, clock)
+    env = EvalChat(container, store, chats, llm, clock, telegram)
     await container.agents.publish(env.manager())  # Vendas, Trocas e Entregas no ar
     return env
 

@@ -15,7 +15,7 @@ Login = Callable[[str], Awaitable[httpx.Response]]
 
 CONFIG = {"providers", "models", "stages", "budget"}
 PROVIDER = {"id", "status", "keyMasked", "checkedAt", "errorMessage"}
-MODEL = {"id", "provider", "name", "stages", "tier", "estimatedPer1k"}
+MODEL = {"id", "provider", "name", "stages", "tier", "estimatedPer1k", "perMinute"}
 STAGE = {"stage", "modelId", "fallbackModelId", "atCheapest"}
 USAGE = {
     "period",
@@ -115,7 +115,8 @@ async def test_uso_no_formato_do_front(
     assert body["totalCost"] == 0.06
     assert set(body["month"]) == {"spent", "projected", "limit"}
     assert body["byDay"][-1] == {"date": "2026-12-01", "costs": {"openai": 0.0, "gemini": 0.0, "anthropic": 0.06}}
-    assert [s["stage"] for s in body["byStage"]] == ["router", "specialists", "embeddings", "ocr"]
+    assert [s["stage"] for s in body["byStage"]] == ["router", "specialists", "embeddings", "ocr", "audio"]
+    assert all(set(s) == {"stage", "calls", "tokens", "cost", "seconds"} for s in body["byStage"])
     assert set(body["byModel"][0]) == BY_MODEL
     assert body["cache"] == {"readTokens": 0, "writeTokens": 0, "savings": 0.0}
     # As três conversas de demonstração começaram hoje; Larissa e Rafael foram transferidas.
