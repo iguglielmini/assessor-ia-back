@@ -61,7 +61,8 @@ reescreve para esta API sem o prefixo, então não há CORS.
 - Próximos (fatias verticais, cada uma termina com o front ligado sem mock):
   2.1. Memória da conversa (seção abaixo e `docs/ARCHITECTURE.md`): avaliação (`make eval`), ordem do prompt,
      estado estruturado, teto de tokens com resumo, cliente que volta e estado no transbordo. Vem antes das
-     integrações de estoque e carrinho.
+     integrações de estoque e carrinho. Feitos: passos 1 a 3 (estado em `conversation_states`, migração `0008`;
+     regras de encaminhamento da Recepção; cache da Anthropic nos assistentes).
   4. resto: limite de tentativas no login
   5. `privacy`: exportar e anonimizar os dados de um cliente, retenção (decisões jurídicas pendentes)
 - A camada de privacidade (LGPD, abaixo) nasce na fatia 1 e acompanha todas as outras.
@@ -82,7 +83,7 @@ Portas:
 
 | Porta | Faz | Adaptador inicial |
 |---|---|---|
-| `PiiRedactor` | acha e troca dados pessoais por marcadores (`[CPF_1]`, `[TELEFONE_1]`, `[EMAIL_1]`, `[CARTAO_1]`, `[CNPJ_1]`) e devolve o mapa para desfazer | regex com validação de dígito verificador (CPF, CNPJ, Luhn para cartão) |
+| `PiiRedactor` | acha e troca dados pessoais por marcadores (`[CPF_1]`, `[TELEFONE_1]`, `[EMAIL_1]`, `[CARTAO_1]`, `[CNPJ_1]`, `[PEDIDO_1]`) e devolve o mapa para desfazer | regex com validação de dígito verificador (CPF, CNPJ, Luhn para cartão); pedido só com a palavra "pedido" antes |
 | `FieldCipher` | cifra e decifra campos sensíveis em repouso | AES-256-GCM com chave da variável de ambiente; troca por KMS depois sem mexer no domínio |
 | `BlindIndex` | permite buscar por telefone ou e-mail sem guardar em claro | HMAC-SHA256 com chave própria, separada da chave de cifra |
 | `AuditLog` | registra quem acessou ou exportou dado pessoal | tabela só de inserção (`audit_events`) |

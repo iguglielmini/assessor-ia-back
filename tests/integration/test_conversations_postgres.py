@@ -26,6 +26,7 @@ from assessoria.modules.conversations.domain.models import Channel, Mode
 from assessoria.modules.identity.adapters.outbound.persistence.sqlalchemy import SqlUnitOfWork
 from assessoria.modules.identity.adapters.outbound.security import Argon2PasswordHasher
 from assessoria.scripts.seed import seed, seed_conversations
+from assessoria.shared.domain.memory import ConversationState, Product, StateUpdate, Topic, apply, with_order
 from assessoria.shared.domain.privacy import AuditAction, AuditEvent
 from assessoria.shared.infrastructure.db import make_engine, make_session_factory
 from assessoria.shared.infrastructure.privacy.audit import SqlAuditLog
@@ -96,6 +97,43 @@ async def test_dado_pessoal_nao_fica_em_claro(db: Db) -> None:
         latest = await uow.handoffs.latest_for(["c_larissa", "c_rafael"])
         assert latest["c_larissa"].note == "O agente não tem ferramenta para consultar pedidos."
         assert latest["c_rafael"].note is None
+
+
+async def test_estado_da_conversa_cifrado_e_preso_a_conversa(db: Db) -> None:
+    """Memória da conversa: o estado inteiro fica num campo cifrado, amarrado à conversa dele."""
+    now = datetime.now(UTC)
+    learned = StateUpdate(
+        Topic("a_vendas", "Vendas"), Product("Trilha Pro", (("cor", "grafite"),)), promises=("ligar",)
+    )
+    state = with_order(apply(None, learned, now), "784512", now)
+    async with db.uow() as uow:
+        assert await uow.states.get("c_joao") is None
+        await uow.states.save("c_aurora", "c_joao", state)
+        await uow.commit()
+    async with db.uow() as uow:
+        assert await uow.states.get("c_joao") == state
+        # Gravar de novo substitui (uma linha por conversa).
+        newer = with_order(state, "990011", now)
+        await uow.states.save("c_aurora", "c_joao", newer)
+        await uow.states.save("c_aurora", "c_rafael", ConversationState())
+        await uow.commit()
+    async with db.uow() as uow:
+        assert await uow.states.get("c_joao") == newer
+        assert await uow.states.get("c_rafael") == ConversationState()
+    dump = await db.all("SELECT * FROM conversation_states")
+    for secret in ("784512", "990011", "Trilha", "grafite", "ligar"):
+        assert secret not in dump
+    async with db.engine.begin() as conn:
+        # Copiar o estado de uma conversa para outra não funciona: a cifra amarra o valor à conversa.
+        await conn.execute(
+            text(
+                "UPDATE conversation_states SET data_enc = (SELECT data_enc FROM conversation_states "
+                "WHERE conversation_id = 'c_joao') WHERE conversation_id = 'c_rafael'"
+            )
+        )
+    async with db.uow() as uow:
+        with pytest.raises(Exception, match="decifrar"):
+            await uow.states.get("c_rafael")
 
 
 async def test_acha_o_contato_pelo_indice_cego(db: Db) -> None:

@@ -24,6 +24,9 @@ class HandoffRulesIO(CamelModel):
     customer_asks: bool
     misunderstandings: int = Field(ge=0, le=5)
     tool_failure: bool
+    #: Regras de encaminhamento (quando uma pessoa assume direto). Sem o campo (front de antes da fatia
+    #: 2.1), o que está salvo fica como está; lista vazia apaga. Os limites com mensagem ficam no domínio.
+    always_human: list[str] | None = Field(default=None, max_length=50)
 
 
 class RouterConfigIn(CamelModel):
@@ -42,7 +45,9 @@ class RouterConfigIn(CamelModel):
             fallback=self.fallback,
             confidence_threshold=self.confidence_threshold,
             max_intents_per_message=self.max_intents_per_message,
-            handoff_rules=HandoffRules(r.no_answer, r.customer_asks, r.misunderstandings, r.tool_failure),
+            handoff_rules=HandoffRules(
+                r.no_answer, r.customer_asks, r.misunderstandings, r.tool_failure, tuple(r.always_human or ())
+            ),
             review_answers=self.review_answers,
         )
 
@@ -63,6 +68,7 @@ class RouterOut(RouterConfigIn):
                 customer_asks=r.customer_asks,
                 misunderstandings=r.misunderstandings,
                 tool_failure=r.tool_failure,
+                always_human=list(r.always_human),
             ),
             review_answers=config.review_answers,
             state=state,

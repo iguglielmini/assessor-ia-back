@@ -44,7 +44,7 @@ ROUTER = {
     "reviewAnswers",
     "state",
 }
-RULES = {"noAnswer", "customerAsks", "misunderstandings", "toolFailure"}
+RULES = {"noAnswer", "customerAsks", "misunderstandings", "toolFailure", "alwaysHuman"}
 SPECIALIST = {
     "id",
     "name",
@@ -269,3 +269,31 @@ async def test_sugerir_com_ia_no_formato_do_front(
     assert (empty.status_code, empty.json()["code"]) == (422, "no_bases")
     await login("carlos")
     assert (await client.post("/agents/suggest", json={"baseIds": ["b_trocas"]})).status_code == 403
+
+
+async def test_regras_de_encaminhamento(client: httpx.AsyncClient, login: Login) -> None:
+    """Lista nova em `handoffRules.alwaysHuman`. Front de antes da fatia 2.1 não manda o campo: fica o salvo."""
+    await login("marina")
+    router = {k: v for k, v in (await client.get("/agents")).json()["router"].items() if k != "state"}
+    assert router["handoffRules"]["alwaysHuman"] == []
+    rules = {**router["handoffRules"], "alwaysHuman": ["  Menciona   Procon ou advogado ", "Assunto de saúde", " "]}
+    saved = await client.put("/agents/router", json={**router, "handoffRules": rules})
+    assert saved.json()["router"]["handoffRules"]["alwaysHuman"] == ["Menciona Procon ou advogado", "Assunto de saúde"]
+
+    old_front = {k: v for k, v in router["handoffRules"].items() if k != "alwaysHuman"}
+    kept = await client.put("/agents/router", json={**router, "handoffRules": old_front, "maxIntentsPerMessage": 1})
+    assert kept.json()["router"]["handoffRules"]["alwaysHuman"] == ["Menciona Procon ou advogado", "Assunto de saúde"]
+    assert kept.json()["router"]["maxIntentsPerMessage"] == 1
+
+    cleared = await client.put("/agents/router", json={**router, "handoffRules": {**old_front, "alwaysHuman": []}})
+    assert cleared.json()["router"]["handoffRules"]["alwaysHuman"] == []
+
+    many = {**old_front, "alwaysHuman": [f"regra {n}" for n in range(11)]}
+    too_many = await client.put("/agents/router", json={**router, "handoffRules": many})
+    assert (too_many.status_code, too_many.json()["code"]) == (422, "invalid_router")
+    long = {**old_front, "alwaysHuman": ["x" * 121]}
+    too_long = await client.put("/agents/router", json={**router, "handoffRules": long})
+    assert (too_long.status_code, too_long.json()["code"]) == (422, "invalid_router")
+    twice = {**old_front, "alwaysHuman": ["Assunto de saúde", "assunto de SAÚDE"]}
+    repeated = await client.put("/agents/router", json={**router, "handoffRules": twice})
+    assert (repeated.status_code, repeated.json()["code"]) == (422, "invalid_router")

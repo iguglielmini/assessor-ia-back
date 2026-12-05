@@ -1,8 +1,11 @@
 """Redator de dados pessoais por expressão regular, com validação de dígito verificador.
 
 Só vira marcador o que passa na validação: um número com cara de CPF e dígito errado não é CPF.
-Isso evita esconder do modelo número de pedido, CEP ou data, que ele precisa para atender.
-A ordem importa (veja `_RULES`): e-mail, CNPJ e CPF primeiro, depois telefone e cartão.
+Isso evita esconder do modelo CEP, data ou valor, que ele precisa para atender.
+O número de pedido vira marcador só com a palavra "pedido" antes (fatia 2.1, memória da conversa): o
+estado guarda o pedido e o modelo só vê `[PEDIDO_1]`, que ele repete e a nossa API desfaz na resposta.
+O número de verdade só vai sair numa ferramenta (consulta de pedido), nunca para o modelo.
+A ordem importa (veja `_RULES`): pedido, e-mail, CNPJ e CPF primeiro, depois telefone e cartão.
 """
 
 from __future__ import annotations
@@ -16,6 +19,11 @@ _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 _CNPJ = re.compile(r"(?<![\d./-])\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}(?![\d/-]|\.\d)")
 _CPF = re.compile(r"(?<![\d./-])\d{3}\.?\d{3}\.?\d{3}-?\d{2}(?![\d/-]|\.\d)")
 _CARD = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
+#: "pedido 784512", "pedido nº 784512", "meu pedido é o 784512", "pedido #784512", "pedido: 784512".
+#: Só o número vira marcador; a palavra "pedido" fica, para o modelo saber o que é.
+_ORDER = re.compile(
+    r"(?i)(\bpedidos?(?:\s+(?:n[º°o]|n\.|n[uú]mero|é|e|eh|era|o))*\s*[#:]?\s*)(\d{4,12})(?!\d)(?![/.,-]\d)"
+)
 _PHONE = re.compile(r"(?<![\d+])(?:\+?55[\s.-]?)?\(?\d{2}\)?[\s.-]?\d{4,5}[\s.-]?\d{4}(?!\d)")
 
 
@@ -98,8 +106,12 @@ class RegexPiiRedactor:
                 mapping[marker] = original
             return by_value[key]
 
+        def order(m: re.Match[str]) -> str:
+            return m.group(1) + marker_for(PiiKind.PEDIDO, m.group(2))
+
         out: list[str] = []
         for text in texts:
+            text = _ORDER.sub(order, text)
             for kind, pattern, valid in _RULES:
 
                 def swap(m: re.Match[str], kind: PiiKind = kind, valid: Callable[[str], bool] = valid) -> str:
@@ -107,4 +119,9 @@ class RegexPiiRedactor:
 
                 text = pattern.sub(swap, text)
             out.append(text)
+        # Pedido já reconhecido também é trocado quando aparece solto depois ("de novo, 784512").
+        for (kind, value), marker in by_value.items():
+            if kind is PiiKind.PEDIDO:
+                loose = re.compile(rf"(?<![\d/.,-]){re.escape(value)}(?!\d)(?![/.,-]\d)")
+                out = [loose.sub(marker, text) for text in out]
         return Redaction(tuple(out), mapping)

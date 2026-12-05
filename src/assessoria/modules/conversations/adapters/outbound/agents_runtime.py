@@ -20,12 +20,18 @@ class PublishedAgentsRuntime:
 
     async def reply(self, data: AgentInput) -> AgentReply:
         history = [TurnLine("customer" if m.author is Author.CUSTOMER else "assistant", m.text) for m in data.history]
-        answer = await self._agents.answer(data.company_id, data.conversation_id, history, data.text)
+        answer = await self._agents.answer(data.company_id, data.conversation_id, history, data.text, data.state)
         reason = None
         if answer.handoff is HandoffKind.CUSTOMER_ASKED:
             reason = HandoffReason.CUSTOMER_REQUESTED
-        elif answer.handoff is HandoffKind.RULES:
+        elif answer.handoff in (HandoffKind.RULES, HandoffKind.RULE_MATCH):
             reason = HandoffReason.OTHER
         elif answer.handoff is not None:
             reason = HandoffReason.NO_ANSWER
-        return AgentReply(answer.text, answer.label, handoff_reason=reason, handoff_note=answer.handoff_label)
+        return AgentReply(
+            answer.text,
+            answer.label,
+            handoff_reason=reason,
+            handoff_note=answer.handoff_label,
+            state_update=answer.memory,
+        )

@@ -8,6 +8,8 @@ from datetime import datetime
 from types import TracebackType
 from typing import Literal, Protocol, Self
 
+from assessoria.shared.domain.memory import NO_UPDATE, ConversationState, StateUpdate
+
 from ..domain.models import (
     AgentRun,
     HandoffKind,
@@ -76,10 +78,12 @@ class TurnLine:
 
 @dataclass(frozen=True, slots=True)
 class Turn:
-    """A mensagem do cliente e o histórico, já redigidos (sem dado pessoal)."""
+    """A mensagem do cliente, o histórico e o estado da conversa, já redigidos (sem dado pessoal)."""
 
     history: tuple[TurnLine, ...]
     text: str
+    #: Estado estruturado da conversa (memória). None no simulador e na primeira mensagem.
+    state: ConversationState | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +118,8 @@ class RunContext:
     company_id: str
     run_id: str
     conversation_id: str | None
+    #: Hora da execução: carimba as mudanças de estado vistas pelos nós seguintes do grafo.
+    now: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +149,8 @@ class RunResult:
     handoff_label: str | None
     steps: int
     error: str | None = None
+    #: O que esta execução aprendeu para o estado da conversa (assunto, produto, correções, promessas).
+    memory: StateUpdate = NO_UPDATE
 
     @property
     def cited_documents(self) -> tuple[str, ...]:

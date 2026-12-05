@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -56,7 +57,13 @@ class Recorder:
 
 
 def _claude(text: str, stop: str = "end_turn") -> SimpleNamespace:
-    usage = SimpleNamespace(input_tokens=120, cache_read_input_tokens=30, output_tokens=15, inference_geo="us")
+    usage = SimpleNamespace(
+        input_tokens=120,
+        cache_read_input_tokens=30,
+        cache_creation_input_tokens=10,
+        output_tokens=15,
+        inference_geo="us",
+    )
     return SimpleNamespace(stop_reason=stop, content=[SimpleNamespace(type="text", text=text)], usage=usage)
 
 
@@ -72,7 +79,8 @@ async def test_anthropic_pede_saida_estruturada_e_reserva_no_servidor() -> None:
     create = Recorder(_claude('{"ok": true}'))
     result = await AnthropicProvider(_anthropic(create)).generate("k", "claude-opus-5-5", JSON, 5)
     assert result.data == {"ok": True}
-    assert (result.input_tokens, result.output_tokens, result.region) == (150, 15, "us")
+    # Entrada conta tudo: sem cache (120), lido do cache (30) e gravado no cache (10).
+    assert (result.input_tokens, result.output_tokens, result.region) == (160, 15, "us")
     sent = create.kwargs
     assert sent["output_config"] == {"effort": "medium", "format": {"type": "json_schema", "schema": SCHEMA}}
     assert sent["fallbacks"] == "default" and sent["betas"] == ["server-side-fallback-2026-07-01"]
@@ -81,6 +89,43 @@ async def test_anthropic_pede_saida_estruturada_e_reserva_no_servidor() -> None:
     await AnthropicProvider(_anthropic(create)).generate("k", "claude-haiku-5-5", CHAT, 5)
     assert create.kwargs["fallbacks"] is anthropic.omit and "format" not in create.kwargs["output_config"]
     assert [m["role"] for m in create.kwargs["messages"]] == ["user", "assistant", "user"]
+
+
+async def test_anthropic_marca_o_cache_no_fim_das_instrucoes_e_do_historico() -> None:
+    """Memória da conversa, regra 5: regras e instruções ficam num bloco com cache; o estado, em outro,
+    sem; e a última mensagem do histórico também marca o cache, para a próxima mensagem reaproveitar."""
+    create = Recorder(_claude('{"ok": true}'))
+    request = LlmRequest(
+        "Regras e instruções\n\nEstado da conversa",
+        (
+            LlmMessage("user", "Quanto custa?"),
+            LlmMessage("assistant", "R$ 349,90"),
+            LlmMessage("user", "Contexto desta mensagem: trechos"),
+            LlmMessage("user", "E no azul?"),
+        ),
+        schema=SCHEMA,
+        cache_system=len("Regras e instruções"),
+        cache_messages=2,
+    )
+    await AnthropicProvider(_anthropic(create)).generate("k", "claude-opus-5-5", request, 5)
+    sent = create.kwargs
+    assert sent["system"] == [
+        {"type": "text", "text": "Regras e instruções", "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": "\n\nEstado da conversa"},
+    ]
+    messages = sent["messages"]
+    assert messages[1] == {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "R$ 349,90", "cache_control": {"type": "ephemeral"}}],
+    }
+    assert messages[0] == {"role": "user", "content": "Quanto custa?"}
+    assert messages[3] == {"role": "user", "content": "E no azul?"}
+
+    # Sem histórico e com o `system` inteiro fixo: um bloco só, com cache.
+    only_system = replace(request, messages=request.messages[-1:], cache_system=len(request.system), cache_messages=0)
+    await AnthropicProvider(_anthropic(create)).generate("k", "claude-opus-5-5", only_system, 5)
+    assert create.kwargs["system"] == [{"type": "text", "text": request.system, "cache_control": {"type": "ephemeral"}}]
+    assert create.kwargs["messages"] == [{"role": "user", "content": "E no azul?"}]
 
 
 @pytest.mark.parametrize(

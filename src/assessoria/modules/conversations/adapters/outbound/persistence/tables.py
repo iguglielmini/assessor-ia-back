@@ -105,3 +105,16 @@ class HandoffRow(Base):
     assigned_to_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     at: Mapped[datetime] = mapped_column(UtcDateTime())
     taken_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
+
+
+class ConversationStateRow(Base):
+    """Estado estruturado da conversa (memória). Um registro por conversa, inteiro e cifrado: tem texto
+    do cliente (produto, correções, promessas) e o número do pedido. Nunca vai para `agent_runs`,
+    `llm_usage` nem para o Langfuse."""
+
+    __tablename__ = "conversation_states"
+
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True)
+    company_id: Mapped[str] = mapped_column(ForeignKey("companies.id", ondelete="CASCADE"), index=True)
+    data_enc: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(UtcDateTime())

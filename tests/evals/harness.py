@@ -12,10 +12,11 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 
 from assessoria.container import Container
-from assessoria.modules.conversations.domain.models import Author, Channel, Conversation, Message, Mode
+from assessoria.modules.conversations.domain.models import Author, Channel, Conversation, Handoff, Message, Mode
 from assessoria.modules.identity.domain.models import Actor
 from assessoria.shared.domain.ids import new_id
 from assessoria.shared.domain.llm import LlmRequest
+from assessoria.shared.domain.memory import ConversationState
 from tests.fakes import ConversationStore, FakeProvider, FixedClock, MemoryStore
 
 WIDGET = "wk_aurora_demo"
@@ -89,6 +90,16 @@ class Customer:
         self._chat.chats.conversations[conversation.id] = replace(conversation, last_message_at=at)
         self._chat.clock.at = at + timedelta(minutes=1)
 
+    def state(self) -> ConversationState | None:
+        """O estado estruturado gravado (cifrado no banco de verdade). Na tela da equipe, é o passo 5."""
+        assert self.conversation_id is not None
+        return self._chat.chats.states.get(self.conversation_id)
+
+    def handoff(self) -> Handoff | None:
+        """O transbordo mais recente da conversa."""
+        found = [h for h in self._chat.chats.handoffs.values() if h.conversation_id == self.conversation_id]
+        return max(found, key=lambda h: h.at) if found else None
+
     def close(self) -> None:
         """Encerra a conversa (a API ainda não tem a rota; o eval faz direto no banco em memória)."""
         conversation = self.conversation()
@@ -119,6 +130,14 @@ class EvalChat:
     def manager(self) -> Actor:
         user = self.store.users["u_marina"]
         return Actor.of(user, self.store.companies[user.company_id])
+
+    async def forwarding_rules(self, *rules: str) -> None:
+        """Preenche as regras de encaminhamento da Recepção e publica, como a gerente faria na tela."""
+        agents, manager = self.container.agents, self.manager()
+        router = (await agents.config(manager)).router
+        rules_changed = replace(router.handoff_rules, always_human=rules)
+        await agents.save_router(manager, replace(router, handoff_rules=rules_changed))
+        await agents.publish(manager)
 
     async def team_view(self, customer: Customer) -> object:
         """O que a equipe recebe ao abrir a conversa (`GET /conversations/{id}`)."""

@@ -8,6 +8,8 @@ from datetime import datetime
 from types import TracebackType
 from typing import Protocol, Self
 
+from assessoria.shared.domain.memory import NO_UPDATE, ConversationState, StateUpdate
+
 from ..domain.models import (
     Author,
     Channel,
@@ -90,6 +92,13 @@ class HandoffRepository(Protocol):
         ...
 
 
+class ConversationStateRepository(Protocol):
+    """O estado estruturado de cada conversa (memória). Guardado cifrado, inteiro, numa linha por conversa."""
+
+    async def get(self, conversation_id: str) -> ConversationState | None: ...
+    async def save(self, company_id: str, conversation_id: str, state: ConversationState) -> None: ...
+
+
 class ConversationUnitOfWork(Protocol):
     @property
     def chat_settings(self) -> ChatSettingsRepository: ...
@@ -103,6 +112,8 @@ class ConversationUnitOfWork(Protocol):
     def messages(self) -> MessageRepository: ...
     @property
     def handoffs(self) -> HandoffRepository: ...
+    @property
+    def states(self) -> ConversationStateRepository: ...
 
     async def __aenter__(self) -> Self: ...
     async def __aexit__(
@@ -143,6 +154,8 @@ class AgentInput:
     conversation_id: str
     history: tuple[TurnMessage, ...]
     text: str
+    #: Estado da conversa já redigido, com o pedido só como marcador.
+    state: ConversationState | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +165,8 @@ class AgentReply:
     #: Preenchido quando o agente decide passar para a equipe.
     handoff_reason: HandoffReason | None = None
     handoff_note: str | None = None
+    #: O que o agente aprendeu para o estado (com marcadores: quem grava desfaz antes).
+    state_update: StateUpdate = NO_UPDATE
 
 
 class AgentRuntime(Protocol):

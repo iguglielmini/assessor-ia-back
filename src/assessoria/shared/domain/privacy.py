@@ -23,6 +23,9 @@ class PiiKind(StrEnum):
     CARTAO = "CARTAO"
     TELEFONE = "TELEFONE"
     EMAIL = "EMAIL"
+    #: Número de pedido citado pelo cliente ("meu pedido é o 784512"). Só com a palavra "pedido" antes:
+    #: número solto (CEP, data, valor) continua indo ao modelo.
+    PEDIDO = "PEDIDO"
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +42,25 @@ class Redaction:
     @property
     def found(self) -> bool:
         return bool(self.mapping)
+
+    def originals(self, kind: PiiKind) -> dict[str, str]:
+        """Os marcadores de um tipo e o valor de cada um (ex.: `[PEDIDO_1]` → `784512`)."""
+        prefix = f"[{kind.value}_"
+        return {m: v for m, v in self.mapping.items() if m.startswith(prefix)}
+
+    def mark(self, kind: PiiKind, value: str) -> str:
+        """O marcador de um valor que não estava nos textos (o pedido guardado no estado da conversa).
+
+        Se o valor já apareceu, devolve o mesmo marcador; senão cria o próximo e o põe no mapa, para
+        `restore` desfazer igual aos outros.
+        """
+        found = self.originals(kind)
+        for marker, original in found.items():
+            if original == value:
+                return marker
+        marker = f"[{kind.value}_{len(found) + 1}]"
+        self.mapping[marker] = value
+        return marker
 
     def restore(self, text: str) -> str:
         """Desfaz os marcadores numa resposta (por exemplo, para confirmar o CPF ao cliente)."""

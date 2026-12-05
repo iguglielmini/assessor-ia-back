@@ -6,6 +6,11 @@ Privacidade:
 - o visitante é identificado por um id aleatório, cifrado e com índice cego como os telefones;
 - na primeira mensagem, o assistente manda o aviso de privacidade, e o envio fica registrado;
 - o agente só recebe texto redigido (`PiiRedactor`); os marcadores são desfeitos aqui, depois.
+
+Memória da conversa: o estado estruturado é lido aqui, redigido junto com o histórico (mesmo mapa, o
+mesmo dado vira o mesmo marcador nos dois) e vai para o agente com o pedido só como marcador. O que
+o agente aprendeu volta com marcadores, que são desfeitos antes de gravar: em repouso o estado fica
+com os valores de verdade, cifrado.
 """
 
 from __future__ import annotations
@@ -16,8 +21,9 @@ from datetime import datetime, timedelta
 
 from assessoria.shared.domain.errors import InvalidInput, NotAuthenticated, NotFound
 from assessoria.shared.domain.ids import new_id
+from assessoria.shared.domain.memory import EMPTY_STATE, ConversationState, apply, record_done, with_order
 from assessoria.shared.domain.ports import Clock, TokenGenerator
-from assessoria.shared.domain.privacy import PiiRedactor
+from assessoria.shared.domain.privacy import PiiKind, PiiRedactor
 
 from ..domain.models import (
     HANDOFF_REASON_LABELS,
@@ -214,14 +220,35 @@ class CustomerChatService:
             return _Incoming(conversation.id, created, None, None)  # com a equipe: a pessoa responde pela caixa
 
         context = [m for m in history if m.author is not Author.SYSTEM][-HISTORY_SIZE:]
-        redaction = self._redactor.redact(*(m.text for m in context), text)
+        state = await self._remember_order(uow, conversation, text)
+        texts = state.texts()
+        redaction = self._redactor.redact(*(m.text for m in context), *texts, text)
+        lines, rest = redaction.texts[: len(context)], redaction.texts[len(context) : -1]
+        view = state.with_texts(rest)
+        if state.order is not None:
+            # O número nunca vai ao modelo: só o marcador, que o `restore` desfaz na resposta.
+            view = replace(view, order=redaction.mark(PiiKind.PEDIDO, state.order))
         agent_input = AgentInput(
             company_id=contact.company_id,
             conversation_id=conversation.id,
-            history=tuple(TurnMessage(m.author, t) for m, t in zip(context, redaction.texts, strict=False)),
+            history=tuple(TurnMessage(m.author, t) for m, t in zip(context, lines, strict=True)),
             text=redaction.texts[-1],
+            state=view,
         )
         return _Incoming(conversation.id, created, agent_input, redaction.restore)
+
+    async def _remember_order(
+        self, uow: ConversationUnitOfWork, conversation: Conversation, text: str
+    ) -> ConversationState:
+        """Lê o estado da conversa e, se o cliente citou um pedido, guarda (regra, sem modelo)."""
+        state = await uow.states.get(conversation.id) or EMPTY_STATE
+        orders = list(self._redactor.redact(text).originals(PiiKind.PEDIDO).values())
+        if orders:
+            remembered = with_order(state, orders[-1], self._clock.now())
+            if remembered != state:
+                await uow.states.save(conversation.company_id, conversation.id, remembered)
+            state = remembered
+        return state
 
     async def _store_reply(
         self,
@@ -235,6 +262,9 @@ class CustomerChatService:
         text = restore(reply.text) if restore else reply.text
         bot = new_message(conversation, Author.BOT, text, stamp.next(), agent_label=reply.label)
         conversation = await _post(uow, conversation, bot, created)
+        before = await uow.states.get(conversation.id)
+        update = reply.state_update.map(restore) if restore else reply.state_update
+        state = apply(before, update, self._clock.now())
         if reply.handoff_reason is not None:
             at = stamp.next()
             conversation = conversation.with_changes(mode=Mode.QUEUE, assignee_id=None)
@@ -259,6 +289,9 @@ class CustomerChatService:
                 new_message(conversation, Author.SYSTEM, f"Transbordo automático · {label}", at),
                 created,
             )
+            state = record_done(state, f"passou a conversa para a equipe ({reply.handoff_note or label})", at)
+        if state != (before or EMPTY_STATE):
+            await uow.states.save(conversation.company_id, conversation.id, state)
         return created
 
     async def _visitor(

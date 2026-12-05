@@ -2,7 +2,9 @@
 
 - Anthropic: Messages API, saída estruturada por `output_config.format` e esforço por
   `output_config.effort`. Nos modelos que aceitam, liga a reserva do próprio servidor para recusas
-  (`fallbacks: "default"`); a reserva entre provedores é do `ModelGateway`.
+  (`fallbacks: "default"`); a reserva entre provedores é do `ModelGateway`. Cache explícito do começo
+  do pedido (`cache_control`) quando o pedido marca até onde ele não muda (`cache_system`,
+  `cache_messages`): no fim das regras e instruções e no fim do histórico.
 - OpenAI: Chat Completions com Structured Outputs (`response_format` com `json_schema` estrito).
 - Gemini: `generate_content` com `response_json_schema`.
 
@@ -15,7 +17,7 @@ import asyncio
 import base64
 import json
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import anthropic
 import openai
@@ -94,6 +96,32 @@ def _anthropic_kind(error: anthropic.APIError) -> str:
     return "provider_error"
 
 
+_EPHEMERAL: dict[str, str] = {"type": "ephemeral"}
+
+
+def _anthropic_cached(request: LlmRequest, messages: list[BetaMessageParam]) -> str | list[Any]:
+    """Marca o cache em dois pontos: fim da parte fixa do `system` e fim do histórico.
+
+    O `system` vira dois blocos: o fixo (regras e instruções), com `cache_control`, e o que muda (o
+    estado da conversa), sem. A última mensagem do histórico ganha o segundo `cache_control`, para a
+    próxima mensagem da mesma conversa reaproveitar regras, instruções, estado e histórico.
+    """
+    fixed, rest = request.system[: request.cache_system], request.system[request.cache_system :]
+    blocks: list[Any] = []
+    if fixed.strip():
+        blocks.append({"type": "text", "text": fixed, "cache_control": _EPHEMERAL})
+    if rest.strip():
+        blocks.append({"type": "text", "text": rest})
+    last = min(request.cache_messages, len(messages)) - 1
+    if last >= 0:
+        message: Any = messages[last]
+        content = message["content"]
+        blocks_: list[Any] = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
+        blocks_[-1] = {**blocks_[-1], "cache_control": _EPHEMERAL}
+        messages[last] = cast(BetaMessageParam, {"role": message["role"], "content": blocks_})
+    return blocks or request.system
+
+
 class AnthropicProvider:
     def __init__(self, client: Callable[[str], anthropic.AsyncAnthropic] | None = None) -> None:
         self._client = _cached(client or (lambda key: anthropic.AsyncAnthropic(api_key=key, max_retries=1)))
@@ -117,6 +145,9 @@ class AnthropicProvider:
                 messages.append({"role": "user", "content": [*blocks, {"type": "text", "text": m.text}]})
             else:
                 messages.append({"role": "user", "content": m.text})
+        system: str | list[Any] = request.system
+        if request.cache_system or request.cache_messages:
+            system = _anthropic_cached(request, messages)
         server_fallback = model_id in _SERVER_FALLBACK_MODELS
         fallbacks: Literal["default"] | anthropic.Omit = "default" if server_fallback else anthropic.omit
         try:
@@ -125,7 +156,7 @@ class AnthropicProvider:
                 self._client(key).beta.messages.create(
                     model=model_id,
                     max_tokens=request.max_tokens,
-                    system=request.system,
+                    system=system,
                     messages=messages,
                     output_config=output,
                     betas=[_SERVER_FALLBACK_BETA] if server_fallback else anthropic.omit,
@@ -142,7 +173,10 @@ class AnthropicProvider:
         usage = response.usage
         return LlmResult(
             text=text,
-            input_tokens=usage.input_tokens + (usage.cache_read_input_tokens or 0),
+            # Tudo o que entrou, lido do cache ou não: o custo com o desconto do cache é pendência.
+            input_tokens=usage.input_tokens
+            + (usage.cache_read_input_tokens or 0)
+            + (usage.cache_creation_input_tokens or 0),
             output_tokens=usage.output_tokens,
             data=_parse(text, request),
             region=usage.inference_geo,

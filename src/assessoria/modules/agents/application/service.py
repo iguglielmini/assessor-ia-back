@@ -19,6 +19,7 @@ from enum import StrEnum
 from assessoria.modules.identity.domain.models import Actor
 from assessoria.shared.domain.errors import Conflict, Forbidden, InvalidInput, NotFound
 from assessoria.shared.domain.ids import new_id
+from assessoria.shared.domain.memory import NO_UPDATE, ConversationState, StateUpdate
 from assessoria.shared.domain.permissions import Permission
 from assessoria.shared.domain.ports import Clock
 from assessoria.shared.domain.privacy import PiiRedactor
@@ -96,6 +97,8 @@ class AgentAnswer:
     label: str
     handoff: HandoffKind | None
     handoff_label: str | None
+    #: O que a execução aprendeu para o estado da conversa (ainda redigido: quem grava desfaz os marcadores).
+    memory: StateUpdate = NO_UPDATE
 
 
 class AgentsService:
@@ -124,8 +127,16 @@ class AgentsService:
         async with self._uow() as uow:
             return await _view(uow, actor.company.id)
 
-    async def save_router(self, actor: Actor, config: RouterConfig) -> AgentsConfigView:
+    async def save_router(
+        self, actor: Actor, config: RouterConfig, *, keep_always_human: bool = False
+    ) -> AgentsConfigView:
+        """Salva o rascunho da Recepção. `keep_always_human`: o pedido não trouxe as regras de
+        encaminhamento (front de antes da fatia 2.1), então valem as que já estão salvas."""
         _require(actor, Permission.AGENTS_MANAGE)
+        async with self._uow() as uow:
+            if keep_always_human:
+                current = (await _router(uow, actor.company.id)).handoff_rules.always_human
+                config = replace(config, handoff_rules=replace(config.handoff_rules, always_human=current))
         config = config.validated()
         async with self._uow() as uow:
             await uow.routers.save(actor.company.id, config, self._clock.now())
@@ -223,18 +234,26 @@ class AgentsService:
         return TestReply(result, latency)
 
     async def answer(
-        self, company_id: str, conversation_id: str, history: Sequence[TurnLine], text: str
+        self,
+        company_id: str,
+        conversation_id: str,
+        history: Sequence[TurnLine],
+        text: str,
+        state: ConversationState | None = None,
     ) -> AgentAnswer:
-        """Resposta do atendimento automático. O texto e o histórico já chegam redigidos."""
+        """Resposta do atendimento automático. O texto, o histórico e o estado já chegam redigidos."""
         async with self._uow() as uow:
             publication = await uow.publications.latest(company_id)
         if publication is None:
             return AgentAnswer(NOTHING_PUBLISHED_TEXT, RECEPTION, HandoffKind.TOOL_FAILURE, "Nenhum agente no ar")
         team = _published_team(publication)
-        result, _ = await self._run(team, list(history), text, company_id, conversation_id, is_test=False, redact=False)
+        result, _ = await self._run(
+            team, list(history), text, company_id, conversation_id, is_test=False, redact=False, state=state
+        )
         named = [p.agent_name for p in result.parts]
         label = f"{' + '.join(dict.fromkeys(named)) or RECEPTION} v{publication.version}"
-        return AgentAnswer("\n\n".join(p.text for p in result.parts), label, result.handoff, result.handoff_label)
+        reply = "\n\n".join(p.text for p in result.parts)
+        return AgentAnswer(reply, label, result.handoff, result.handoff_label, result.memory)
 
     async def _run(
         self,
@@ -246,8 +265,9 @@ class AgentsService:
         *,
         is_test: bool,
         redact: bool = True,
+        state: ConversationState | None = None,
     ) -> tuple[RunResult, int]:
-        turn = Turn(tuple(history), text)
+        turn = Turn(tuple(history), text, state)
         restore = None
         if redact:
             redaction = self._redactor.redact(*(line.text for line in history), text)
@@ -258,7 +278,8 @@ class AgentsService:
         span = self._telemetry.start_run(RunStart(run_id, company_id, conversation_id, team.version, is_test))
         started = time.perf_counter()
         try:
-            result = await self._orchestrator.run(team, turn, RunContext(company_id, run_id, conversation_id))
+            ctx = RunContext(company_id, run_id, conversation_id, self._clock.now())
+            result = await self._orchestrator.run(team, turn, ctx)
         except Exception:
             # Fecha a linha do tempo mesmo assim; o erro segue para quem chamou.
             span.end(RunOutcome("error", None, (), 0, round((time.perf_counter() - started) * 1000), "unexpected"))

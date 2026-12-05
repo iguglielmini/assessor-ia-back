@@ -37,6 +37,7 @@ def router_to_json(c: RouterConfig) -> dict[str, Any]:
             "customerAsks": r.customer_asks,
             "misunderstandings": r.misunderstandings,
             "toolFailure": r.tool_failure,
+            "alwaysHuman": list(r.always_human),
         },
         "reviewAnswers": c.review_answers,
     }
@@ -50,7 +51,12 @@ def router_from_json(d: dict[str, Any]) -> RouterConfig:
         confidence_threshold=float(d["confidenceThreshold"]),
         max_intents_per_message=int(d["maxIntentsPerMessage"]),
         handoff_rules=HandoffRules(
-            bool(r["noAnswer"]), bool(r["customerAsks"]), int(r["misunderstandings"]), bool(r["toolFailure"])
+            bool(r["noAnswer"]),
+            bool(r["customerAsks"]),
+            int(r["misunderstandings"]),
+            bool(r["toolFailure"]),
+            # Rascunhos e versões de antes das regras de encaminhamento: nenhuma.
+            tuple(str(x) for x in r.get("alwaysHuman", [])),
         ),
         # Rascunhos e versões de antes da revisão: ligada, como o padrão.
         review_answers=bool(d.get("reviewAnswers", True)),

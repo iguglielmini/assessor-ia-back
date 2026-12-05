@@ -7,12 +7,14 @@ cifra amarra cada valor à sua linha e coluna (`messages.text:<id>`).
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from types import TracebackType
-from typing import Self
+from typing import Any, Self
 
 from sqlalchemy import exists, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from assessoria.modules.conversations.application.ports import InboxQuery
@@ -29,9 +31,26 @@ from assessoria.modules.conversations.domain.models import (
     Mode,
     WidgetSession,
 )
+from assessoria.shared.domain.memory import (
+    CartItem,
+    Commitment,
+    CommitmentKind,
+    ConversationState,
+    Correction,
+    Product,
+    Topic,
+)
 from assessoria.shared.domain.privacy import BlindIndex, FieldCipher
 
-from .tables import ChatSettingsRow, ContactRow, ConversationRow, HandoffRow, MessageRow, WidgetSessionRow
+from .tables import (
+    ChatSettingsRow,
+    ContactRow,
+    ConversationRow,
+    ConversationStateRow,
+    HandoffRow,
+    MessageRow,
+    WidgetSessionRow,
+)
 
 
 def normalize_handle(channel: Channel, handle: str) -> str:
@@ -384,6 +403,82 @@ class SqlHandoffRepository:
         )
 
 
+def state_to_json(state: ConversationState) -> dict[str, Any]:
+    def pairs(items: Sequence[tuple[str, str]]) -> list[list[str]]:
+        return [[n, v] for n, v in items]
+
+    return {
+        "topic": {"agentId": state.topic.agent_id, "label": state.topic.label} if state.topic else None,
+        "product": ({"name": state.product.name, "variants": pairs(state.product.variants)} if state.product else None),
+        "order": state.order,
+        "cart": [{"product": i.product, "variants": pairs(i.variants), "quantity": i.quantity} for i in state.cart],
+        "commitments": [
+            {"kind": c.kind.value, "what": c.what, "by": c.by, "at": c.at.isoformat()} for c in state.commitments
+        ],
+        "corrections": [
+            {"field": c.field, "old": c.old, "new": c.new, "at": c.at.isoformat()} for c in state.corrections
+        ],
+        "summary": state.summary,
+        "summarizedUntil": state.summarized_until,
+        "updatedAt": state.updated_at.isoformat() if state.updated_at else None,
+    }
+
+
+def state_from_json(d: dict[str, Any]) -> ConversationState:
+    def pairs(items: list[list[str]]) -> tuple[tuple[str, str], ...]:
+        return tuple((n, v) for n, v in items)
+
+    topic, product = d.get("topic"), d.get("product")
+    return ConversationState(
+        topic=Topic(topic["agentId"], topic["label"]) if topic else None,
+        product=Product(product["name"], pairs(product["variants"])) if product else None,
+        order=d.get("order"),
+        cart=tuple(CartItem(i["product"], pairs(i["variants"]), i["quantity"]) for i in d.get("cart", [])),
+        commitments=tuple(
+            Commitment(CommitmentKind(c["kind"]), c["what"], c["by"], datetime.fromisoformat(c["at"]))
+            for c in d.get("commitments", [])
+        ),
+        corrections=tuple(
+            Correction(c["field"], c["old"], c["new"], datetime.fromisoformat(c["at"]))
+            for c in d.get("corrections", [])
+        ),
+        summary=d.get("summary"),
+        summarized_until=d.get("summarizedUntil"),
+        updated_at=datetime.fromisoformat(d["updatedAt"]) if d.get("updatedAt") else None,
+    )
+
+
+class SqlConversationStateRepository:
+    """O estado vai inteiro num campo cifrado: tem texto do cliente e o número do pedido."""
+
+    def __init__(self, db: AsyncSession, privacy: _Privacy) -> None:
+        self._db = db
+        self._privacy = privacy
+
+    async def get(self, conversation_id: str) -> ConversationState | None:
+        row = await self._db.get(ConversationStateRow, conversation_id)
+        if row is None:
+            return None
+        return state_from_json(json.loads(self._privacy.open(row.data_enc, _state_where(conversation_id))))
+
+    async def save(self, company_id: str, conversation_id: str, state: ConversationState) -> None:
+        data = json.dumps(state_to_json(state), ensure_ascii=False, separators=(",", ":"))
+        sealed = self._privacy.seal(data, _state_where(conversation_id))
+        at = state.updated_at or datetime.min.replace(tzinfo=UTC)
+        stmt = insert(ConversationStateRow).values(
+            conversation_id=conversation_id, company_id=company_id, data_enc=sealed, updated_at=at
+        )
+        await self._db.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[ConversationStateRow.conversation_id], set_={"data_enc": sealed, "updated_at": at}
+            )
+        )
+
+
+def _state_where(conversation_id: str) -> str:
+    return f"conversation_states.data:{conversation_id}"
+
+
 class SqlConversationUnitOfWork:
     """Uma sessão do SQLAlchemy por caso de uso. Sem commit explícito, tudo é desfeito."""
 
@@ -393,6 +488,7 @@ class SqlConversationUnitOfWork:
     conversations: SqlConversationRepository
     messages: SqlMessageRepository
     handoffs: SqlHandoffRepository
+    states: SqlConversationStateRepository
 
     def __init__(
         self, session_factory: async_sessionmaker[AsyncSession], cipher: FieldCipher, index: BlindIndex
@@ -408,6 +504,7 @@ class SqlConversationUnitOfWork:
         self.conversations = SqlConversationRepository(self._db)
         self.messages = SqlMessageRepository(self._db, self._privacy)
         self.handoffs = SqlHandoffRepository(self._db, self._privacy)
+        self.states = SqlConversationStateRepository(self._db, self._privacy)
         return self
 
     async def __aexit__(

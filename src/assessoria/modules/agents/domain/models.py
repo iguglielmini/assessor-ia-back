@@ -17,6 +17,9 @@ MAX_EXAMPLES = 20
 MAX_EXAMPLE_LENGTH = 200
 MAX_BASES = 20
 MAX_GUIDELINES = 6000
+#: Regras de encaminhamento: poucas e curtas, porque vão inteiras em toda chamada da Recepção.
+MAX_ALWAYS_HUMAN = 10
+MAX_ALWAYS_HUMAN_LENGTH = 120
 
 
 class Fallback(StrEnum):
@@ -42,6 +45,10 @@ class HandoffRules:
     misunderstandings: int
     #: O modelo falhou ou demorou demais.
     tool_failure: bool
+    #: Regras de encaminhamento escritas pela empresa: quando uma delas bate, uma pessoa assume direto,
+    #: sem chamar assistente ("menciona Procon ou advogado", "assunto de saúde"). Diferente das regras
+    #: de conduta (como falar), que ficam com os assistentes, a junta e a revisão.
+    always_human: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +74,18 @@ class RouterConfig:
             raise InvalidInput("Cada mensagem pode ter de 1 a 3 assuntos.", code="invalid_router")
         if not 0 <= self.handoff_rules.misunderstandings <= 5:
             raise InvalidInput("Use de 0 a 5 tentativas antes de passar para a equipe.", code="invalid_router")
-        return replace(self, guidelines=guidelines)
+        rules = tuple(" ".join(r.split()) for r in self.handoff_rules.always_human if r.strip())
+        if len(rules) > MAX_ALWAYS_HUMAN:
+            raise InvalidInput(f"Use até {MAX_ALWAYS_HUMAN} regras de quando uma pessoa assume.", code="invalid_router")
+        if any(len(r) > MAX_ALWAYS_HUMAN_LENGTH for r in rules):
+            raise InvalidInput(
+                f"Escreva cada regra de quando uma pessoa assume com até {MAX_ALWAYS_HUMAN_LENGTH} caracteres.",
+                code="invalid_router",
+            )
+        if len({r.casefold() for r in rules}) < len(rules):
+            raise InvalidInput("Há regras repetidas em quando uma pessoa assume.", code="invalid_router")
+        handoff_rules = replace(self.handoff_rules, always_human=rules)
+        return replace(self, guidelines=guidelines, handoff_rules=handoff_rules)
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +191,8 @@ class HandoffKind(StrEnum):
     TOOL_FAILURE = "tool_failure"
     #: A revisão achou que a resposta fere as regras de conduta e não dava para corrigir.
     RULES = "rules"
+    #: Uma regra de encaminhamento da empresa bateu: a Recepção transfere sem chamar assistente.
+    RULE_MATCH = "rule_match"
 
 
 @dataclass(frozen=True, slots=True)

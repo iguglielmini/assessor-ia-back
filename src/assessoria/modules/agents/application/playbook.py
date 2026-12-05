@@ -21,7 +21,12 @@ O grafo do LangGraph (adaptador) só liga as etapas; o que cada etapa faz está 
    reescreve ou passa para a equipe. Pergunta ampla ou ambígua não é motivo para passar.
 5. `decide`: monta as partes e aplica as regras de transbordo do roteador.
 
-Tudo o que vai para o modelo já chegou redigido (`[CPF_1]`, `[TELEFONE_1]`…).
+Memória da conversa (CLAUDE.md): o estado estruturado vai em toda chamada, depois das regras e das
+instruções e antes do histórico. A Recepção também extrai dele o que mudou (produto, variações e
+correções do cliente) e confere as regras de encaminhamento da empresa (quando uma pessoa assume
+direto, sem chamar assistente). O assistente lista o que a resposta prometeu.
+
+Tudo o que vai para o modelo já chegou redigido (`[CPF_1]`, `[TELEFONE_1]`, `[PEDIDO_1]`…).
 """
 
 from __future__ import annotations
@@ -41,6 +46,7 @@ from assessoria.shared.domain.llm import (
     ModelUnavailable,
     Stage,
 )
+from assessoria.shared.domain.memory import NO_UPDATE, ConversationState, Product, StateUpdate, Topic
 
 from ..domain.models import Fallback, HandoffKind, IntentScore, Outcome
 from .ports import KnowledgeSearch, Part, Reference, RunContext, RunResult, Source, Team, TeamMember, Turn
@@ -54,6 +60,7 @@ NO_ANSWER_TEXT = "Ainda não tenho essa informação aqui. Vou confirmar com a e
 FAILURE_HANDOFF_TEXT = "Tive um problema para responder agora. Vou chamar alguém da equipe para te ajudar."
 FAILURE_RETRY_TEXT = "Tive um problema para responder agora. Pode mandar de novo em instantes?"
 RULES_TEXT = "Vou chamar alguém da equipe para te ajudar com isso. Já te respondem por aqui."
+RULE_MATCH_TEXT = "Vou te passar para alguém da nossa equipe, que vai cuidar disso com você. Já te respondem por aqui."
 THANKS_TEXT = "Por nada! Se precisar de mais alguma coisa, é só chamar."
 GOODBYE_TEXT = "Até mais! Quando precisar, é só mandar mensagem."
 AGAIN_TEXT = "Oi de novo! Em que mais posso te ajudar?"
@@ -92,6 +99,10 @@ class Route:
     social: str = "none"
     #: A pergunta reescrita para a busca nas bases (vazia: busca com o texto do cliente).
     search_query: str = ""
+    #: A regra de encaminhamento que bateu (o texto dela, como a empresa escreveu).
+    rule: str | None = None
+    #: O que a Recepção extraiu para o estado: assunto (regra), produto, variações e correções (modelo).
+    memory: StateUpdate = NO_UPDATE
 
     @property
     def chosen(self) -> tuple[IntentScore, ...]:
@@ -116,6 +127,8 @@ class Answer:
     passages: tuple[Reference, ...] = ()
     #: Resposta única montada a partir de vários especialistas (`member` é o primeiro deles).
     combined_from: tuple[TeamMember, ...] = ()
+    #: O que a resposta promete fazer ("confirmar o prazo com a equipe"), para o estado da conversa.
+    promises: tuple[str, ...] = ()
 
     @property
     def name(self) -> str:
@@ -138,6 +151,44 @@ def _messages(turn: Turn, context: str = "") -> tuple[LlmMessage, ...]:
     if context:
         lines.append(LlmMessage("user", f"{CONTEXT_HEADER}\n\n{context.strip()}"))
     return (*lines, LlmMessage("user", turn.text))
+
+
+STATE_HEADER = "Estado da conversa (o que já se sabe; quando o cliente corrigiu algo, vale o valor novo):"
+
+
+def state_text(state: ConversationState | None) -> str:
+    """O estado estruturado como o modelo lê. Vazio quando ainda não há nada para lembrar."""
+    if state is None or state.empty:
+        return ""
+    lines = [STATE_HEADER]
+    if state.topic is not None:
+        lines.append(f"- assunto atual: {state.topic.label}")
+    if state.product is not None:
+        variants = "; ".join(f"{n}: {v}" for n, v in state.product.variants)
+        lines.append(f"- produto: {state.product.name}" + (f" ({variants})" if variants else ""))
+    if state.order is not None:
+        lines.append(f"- pedido do cliente: {state.order}")
+    if state.cart:
+        items = "; ".join(
+            f"{i.quantity}x {i.product}" + (f" ({', '.join(f'{n}: {v}' for n, v in i.variants)})" if i.variants else "")
+            for i in state.cart
+        )
+        lines.append(f"- carrinho: {items}")
+    else:
+        lines.append("- carrinho: vazio")
+    for done in state.commitments:
+        lines.append(f"- {'prometido' if done.kind == 'promised' else 'feito'} ({done.by}): {done.what}")
+    for fix in state.corrections:
+        lines.append(f"- o cliente corrigiu {fix.field}: {fix.old or '(não tinha)'} → {fix.new}")
+    if state.summary:
+        lines.append(f"- resumo do começo da conversa: {state.summary}")
+    return "\n".join(lines)
+
+
+def _with_state(fixed: str, turn: Turn) -> tuple[str, int]:
+    """O `system` completo e até onde ele não muda: regras e instruções primeiro, o estado depois."""
+    state = state_text(turn.state)
+    return (f"{fixed}\n\n{state}" if state else fixed), len(fixed)
 
 
 _STOPWORDS = frozenset(
@@ -248,6 +299,7 @@ def search_query_request(team: Team, turn: Turn) -> LlmRequest:
         "- não responda a pergunta e não invente fatos: só descreva o que procurar.\n"
         f"{_PRIVACY}"
     )
+    system, _ = _with_state(system, turn)
     schema: dict[str, Any] = {
         "type": "object",
         "properties": {"query": {"type": "string"}},
@@ -270,9 +322,20 @@ def router_request(
     # A dica muda a cada mensagem: vai depois do histórico, não no `system`.
     found = "\n".join(f"- id: {m.id}{_hint(hints.get(m.id), focus)}" for m in team.members if hints.get(m.id))
     context = f"O trecho mais próximo da mensagem nas bases de cada assistente:\n{found}" if found else ""
-    system = (
+    rules = team.router.handoff_rules.always_human
+    forwarding = ""
+    if rules:
+        listed = "\n".join(f"{n}. {rule}" for n, rule in enumerate(rules, 1))
+        forwarding = (
+            "Regras de encaminhamento da empresa: quando a mensagem do cliente se encaixa numa delas, uma "
+            f"pessoa da equipe assume a conversa.\n{listed}\n"
+            "Em handoffRule, dê o número da regra em que a última mensagem do cliente se encaixa, ou 0 se em "
+            "nenhuma. Só marque quando a mensagem tratar de fato do que a regra diz; uma palavra parecida não "
+            "basta. Na dúvida, 0.\n"
+        )
+    fixed = (
         "Você é a recepção do atendimento de uma empresa. Leia a última mensagem do cliente, com o "
-        "histórico como contexto, e diga quais assistentes devem responder.\n\n"
+        "histórico e o estado da conversa como contexto, e diga quais assistentes devem responder.\n\n"
         f"Assistentes disponíveis:\n{agents}\n\n"
         "Para cada assistente que tem a ver com a mensagem, dê uma confiança de 0 a 1. Uma mensagem pode "
         "ter mais de um assunto. Deixe de fora quem não tem relação.\n"
@@ -286,27 +349,59 @@ def router_request(
         'Em social, diga se a mensagem é só um cumprimento (greeting, ex.: "oi", "bom dia, tudo bem?"), '
         "só um agradecimento (thanks) ou só uma despedida (goodbye). Nesses casos, deixe intents vazio. Se "
         'vier junto com uma pergunta ("oi, quanto custa?"), social é none e você classifica a pergunta.\n'
+        f"{forwarding}"
+        "Para o estado da conversa:\n"
+        "- em product, o produto de que a última mensagem fala e as variações que o cliente escolheu (cor, "
+        'tamanho, modelo), com o nome da variação em minúsculas. Continuação ("e no azul?") é o mesmo produto '
+        "do estado, com a variação nova. Se a mensagem não fala de produto, deixe name vazio e variants vazio;\n"
+        '- em corrections, só o que o cliente corrigiu de algo que ele mesmo disse antes ("na verdade é 41": '
+        "field tamanho, value 41). Vazio se ele não corrigiu nada.\n"
         f"{_PRIVACY}"
     )
+    system, _ = _with_state(fixed, turn)
+    pair = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "value": {"type": "string"}},
+        "required": ["name", "value"],
+        "additionalProperties": False,
+    }
+    properties: dict[str, Any] = {
+        "intents": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "agentId": {"type": "string", "enum": [m.id for m in team.members]},
+                    "confidence": {"type": "number"},
+                },
+                "required": ["agentId", "confidence"],
+                "additionalProperties": False,
+            },
+        },
+        "customerWantsHuman": {"type": "boolean"},
+        "social": {"type": "string", "enum": ["none", *SOCIAL]},
+        "product": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "variants": {"type": "array", "items": pair}},
+            "required": ["name", "variants"],
+            "additionalProperties": False,
+        },
+        "corrections": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"field": {"type": "string"}, "value": {"type": "string"}},
+                "required": ["field", "value"],
+                "additionalProperties": False,
+            },
+        },
+    }
+    if rules:
+        properties["handoffRule"] = {"type": "integer"}
     schema: dict[str, Any] = {
         "type": "object",
-        "properties": {
-            "intents": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "agentId": {"type": "string", "enum": [m.id for m in team.members]},
-                        "confidence": {"type": "number"},
-                    },
-                    "required": ["agentId", "confidence"],
-                    "additionalProperties": False,
-                },
-            },
-            "customerWantsHuman": {"type": "boolean"},
-            "social": {"type": "string", "enum": ["none", *SOCIAL]},
-        },
-        "required": ["intents", "customerWantsHuman", "social"],
+        "properties": properties,
+        "required": list(properties),
         "additionalProperties": False,
     }
     messages = _messages(turn, context)
@@ -325,7 +420,49 @@ def parse_route(team: Team, data: dict[str, Any]) -> Route:
     chosen = set(passing[: team.router.max_intents_per_message])
     intents = tuple(IntentScore(m.id, m.draft.name, round(scores.get(m.id, 0.0), 2), m.id in chosen) for m in ranked)
     social = data.get("social")
-    return Route(intents, bool(data.get("customerWantsHuman")), social=social if social in SOCIAL else "none")
+    rules = team.router.handoff_rules.always_human
+    number = data.get("handoffRule")
+    rule = (
+        rules[number - 1]
+        if isinstance(number, int) and not isinstance(number, bool) and 1 <= number <= len(rules)
+        else None
+    )
+    top = next((i for i in intents if i.selected), None)
+    memory = StateUpdate(
+        topic=Topic(top.agent_id, top.agent_name) if top else None,
+        product=_product(data.get("product")),
+        corrections=tuple(_pairs(data.get("corrections"), "field", "value")),
+    )
+    return Route(
+        intents,
+        bool(data.get("customerWantsHuman")),
+        social=social if social in SOCIAL else "none",
+        rule=rule,
+        memory=memory,
+    )
+
+
+def _pairs(items: object, key: str, value: str) -> Iterable[tuple[str, str]]:
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and isinstance(item.get(key), str) and isinstance(item.get(value), str):
+            yield item[key], item[value]
+
+
+def _product(data: object) -> Product | None:
+    if not isinstance(data, dict) or not isinstance(data.get("name"), str) or not data["name"].strip():
+        return None
+    return Product(data["name"], tuple(_pairs(data.get("variants"), "name", "value")))
+
+
+def _promises(data: dict[str, Any]) -> tuple[str, ...]:
+    items = data.get("promises")
+    return tuple(p.strip() for p in items if isinstance(p, str) and p.strip()) if isinstance(items, list) else ()
+
+
+_PROMISES = (
+    'Em promises, liste em poucas palavras cada coisa que a resposta promete fazer depois (ex.: "confirmar '
+    'o prazo com a equipe", "avisar quando o produto chegar"). Vazio se ela não promete nada.\n'
+)
 
 
 def specialist_request(
@@ -345,6 +482,7 @@ def specialist_request(
             "false e deixe answer vazio.\n"
             "Em sources, liste os números dos trechos que você usou (vazio se não usou nenhum).\n"
             "Marque needsHuman como true só quando as instruções mandarem passar este caso para a equipe.\n"
+            "Deixe promises vazio: quem fala com o cliente é a resposta final.\n"
         )
     else:
         task = (
@@ -356,6 +494,7 @@ def specialist_request(
             "perguntando qual é o caso do cliente.\n"
             "Em sources, liste os números dos trechos que você usou (vazio se não usou nenhum).\n"
             "Marque needsHuman como true só quando as instruções mandarem passar este caso para a equipe.\n"
+            f"{_PROMISES}"
             f"{_FORMAT}"
         )
     if references:
@@ -363,7 +502,7 @@ def specialist_request(
         knowledge = f"Trechos dos documentos da empresa (numerados):\n{found}"
     else:
         knowledge = "Nenhum trecho dos documentos da empresa foi encontrado para esta pergunta."
-    system = (
+    fixed = (
         f"Regras de conduta da empresa (valem sempre):\n{team.router.guidelines}\n\n"
         f"Você é o assistente {draft.name}. Você atende: {draft.intent}\n\n"
         f"Como você deve agir com o cliente:\n{draft.instructions}\n\n"
@@ -378,12 +517,22 @@ def specialist_request(
             "answered": {"type": "boolean"},
             "needsHuman": {"type": "boolean"},
             "sources": {"type": "array", "items": {"type": "integer"}},
+            "promises": {"type": "array", "items": {"type": "string"}},
         },
-        "required": ["answer", "answered", "needsHuman", "sources"],
+        "required": ["answer", "answered", "needsHuman", "sources", "promises"],
         "additionalProperties": False,
     }
+    system, cached = _with_state(fixed, turn)
     messages = _messages(turn, knowledge)
-    return LlmRequest(system, messages, schema=schema, max_tokens=SPECIALIST_MAX_TOKENS, effort=Effort.MEDIUM)
+    return LlmRequest(
+        system,
+        messages,
+        schema=schema,
+        max_tokens=SPECIALIST_MAX_TOKENS,
+        effort=Effort.MEDIUM,
+        cache_system=cached,
+        cache_messages=len(turn.history),
+    )
 
 
 def compose_request(team: Team, turn: Turn, answers: Sequence[Answer]) -> LlmRequest:
@@ -398,7 +547,7 @@ def compose_request(team: Team, turn: Turn, answers: Sequence[Answer]) -> LlmReq
             f"Como ele age com o cliente: {draft.instructions}\n"
             f"O que levantou:\n{found}" + (f"\nTrechos que ele usou:\n{quotes}" if quotes else "")
         )
-    system = (
+    fixed = (
         f"Regras de conduta da empresa (valem sempre):\n{team.router.guidelines}\n\n"
         "Você escreve a resposta final do atendimento. A mensagem do cliente tem mais de um assunto, e cada "
         "assistente levantou o que os documentos dele dizem (os levantamentos vêm junto da mensagem).\n\n"
@@ -411,18 +560,32 @@ def compose_request(team: Team, turn: Turn, answers: Sequence[Answer]) -> LlmReq
         "para saber qual vale para o cliente, termine perguntando. Se forem iguais, diga uma vez só.\n"
         "Se uma parte da pergunta não estiver em nenhum levantamento, diga numa frase, no fim, que vai confirmar "
         "essa parte com a equipe. Marque answered como false só se não deu para responder nada útil.\n"
+        f"{_PROMISES}"
         f"{_FORMAT}"
         f"{_PRIVACY}"
     )
     schema: dict[str, Any] = {
         "type": "object",
-        "properties": {"answer": {"type": "string"}, "answered": {"type": "boolean"}},
-        "required": ["answer", "answered"],
+        "properties": {
+            "answer": {"type": "string"},
+            "answered": {"type": "boolean"},
+            "promises": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["answer", "answered", "promises"],
         "additionalProperties": False,
     }
+    system, cached = _with_state(fixed, turn)
     context = "Levantamentos dos assistentes:\n\n" + "\n\n".join(blocks)
     messages = _messages(turn, context)
-    return LlmRequest(system, messages, schema=schema, max_tokens=COMPOSE_MAX_TOKENS, effort=Effort.MEDIUM)
+    return LlmRequest(
+        system,
+        messages,
+        schema=schema,
+        max_tokens=COMPOSE_MAX_TOKENS,
+        effort=Effort.MEDIUM,
+        cache_system=cached,
+        cache_messages=len(turn.history),
+    )
 
 
 def review_request(team: Team, turn: Turn, answer: Answer) -> LlmRequest:
@@ -435,7 +598,7 @@ def review_request(team: Team, turn: Turn, answer: Answer) -> LlmRequest:
         evidence = (
             "A resposta não citou trechos dos documentos: os fatos dela precisam estar nas regras ou nas instruções."
         )
-    system = (
+    fixed = (
         "Você revisa respostas de um atendimento antes de elas irem para o cliente.\n\n"
         f"Regras de conduta da empresa:\n{team.router.guidelines}\n\n"
         f"{conduct}\n\n"
@@ -470,7 +633,16 @@ def review_request(team: Team, turn: Turn, answer: Answer) -> LlmRequest:
         "required": ["verdict", "answer", "reason"],
         "additionalProperties": False,
     }
-    return LlmRequest(system, messages, schema=schema, max_tokens=REVIEW_MAX_TOKENS, effort=Effort.LOW)
+    system, cached = _with_state(fixed, turn)
+    return LlmRequest(
+        system,
+        messages,
+        schema=schema,
+        max_tokens=REVIEW_MAX_TOKENS,
+        effort=Effort.LOW,
+        cache_system=cached,
+        cache_messages=len(turn.history),
+    )
 
 
 class Playbook:
@@ -529,7 +701,13 @@ class Playbook:
         passages = tuple(references[n - 1] for n in used)
         answered = bool(data.get("answered")) and bool(text)
         return Answer(
-            member, text, answered, bool(data.get("needsHuman")), sources=_sources(passages), passages=passages
+            member,
+            text,
+            answered,
+            bool(data.get("needsHuman")),
+            sources=_sources(passages),
+            passages=passages,
+            promises=_promises(data) if not others else (),
         )
 
     async def compose(self, team: Team, turn: Turn, ctx: RunContext, answers: Sequence[Answer]) -> Answer:
@@ -547,7 +725,14 @@ class Playbook:
         answered = bool(data.get("answered")) and bool(text)
         passages = tuple(dict.fromkeys(p for a in answers for p in a.passages))
         return Answer(
-            members[0], text, answered, needs_human, sources=sources, passages=passages, combined_from=members
+            members[0],
+            text,
+            answered,
+            needs_human,
+            sources=sources,
+            passages=passages,
+            combined_from=members,
+            promises=_promises(data),
         )
 
     async def review(self, team: Team, turn: Turn, ctx: RunContext, answer: Answer) -> Answer:
@@ -564,7 +749,9 @@ class Playbook:
         verdict = data.get("verdict")
         if verdict == "handoff":
             reason = str(data.get("reason") or "").strip() or "a resposta feria as regras de conduta"
-            return replace(answer, text=RULES_TEXT, answered=False, reviewed=True, blocked=reason, sources=())
+            return replace(
+                answer, text=RULES_TEXT, answered=False, reviewed=True, blocked=reason, sources=(), promises=()
+            )
         rewritten = str(data.get("answer") or "").strip()
         if verdict == "rewrite" and rewritten:
             return replace(answer, text=rewritten, reviewed=True)
@@ -617,7 +804,24 @@ def decide(
 
     Com `combined` (a junta de vários especialistas), o cliente recebe uma resposta só. Se a junta
     falhou, cada especialista aparece separado, como antes, e o erro fica registrado.
+
+    O resultado leva o que a Recepção extraiu para o estado e as promessas da resposta que foi enviada.
     """
+    result = _decide(team, turn, route, answers, combined)
+    sent = {p.text for p in result.parts}
+    delivered = [combined] if combined is not None and combined.text in sent else list(answers)
+    promised = [a for a in delivered if a.answered and a.text in sent and a.promises]
+    memory = replace(
+        route.memory,
+        promises=tuple(p for a in promised for p in a.promises),
+        by=" + ".join(dict.fromkeys(a.name for a in promised)),
+    )
+    return replace(result, memory=memory)
+
+
+def _decide(
+    team: Team, turn: Turn, route: Route, answers: Sequence[Answer], combined: Answer | None = None
+) -> RunResult:
     rules = team.router.handoff_rules
     delivered = [*answers, *([combined] if combined is not None else [])]
     steps = 1 + len(delivered) + sum(1 for a in delivered if a.reviewed or a.review_failed) + 1
@@ -637,6 +841,17 @@ def decide(
             )
         return RunResult(
             _reception(FAILURE_RETRY_TEXT), route.intents, Outcome.ASKED, None, None, steps, error="model_unavailable"
+        )
+
+    if route.rule is not None:
+        # Regra de encaminhamento da empresa: uma pessoa assume, sem chamar assistente.
+        return RunResult(
+            _reception(RULE_MATCH_TEXT),
+            route.intents,
+            Outcome.HANDOFF,
+            HandoffKind.RULE_MATCH,
+            f"Regra de encaminhamento: {route.rule}"[:200],
+            steps,
         )
 
     if route.customer_wants_human and rules.customer_asks:

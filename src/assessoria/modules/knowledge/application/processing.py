@@ -154,7 +154,9 @@ class DocumentProcessor:
         for marker, original in redaction.mapping.items():
             if not marker.startswith(keep):
                 safe = safe.replace(marker, original)
-        return safe, redaction.found
+        # Número de pedido num documento da empresa fica no trecho e não gera o aviso de dado pessoal.
+        orders = redaction.originals(PiiKind.PEDIDO)
+        return safe, any(marker not in orders for marker in redaction.mapping)
 
     async def _ocr(self, document: Document, image: LlmImage | None) -> str:
         if image is None:

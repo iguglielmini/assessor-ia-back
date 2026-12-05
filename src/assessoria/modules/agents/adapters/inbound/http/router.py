@@ -27,7 +27,8 @@ async def get_config(actor: ActorDep, container: ContainerDep) -> AgentsConfigOu
 
 @router.put("/router")
 async def save_router(body: RouterConfigIn, actor: ActorDep, container: ContainerDep) -> AgentsConfigOut:
-    return AgentsConfigOut.of(await container.agents.save_router(actor, body.to_domain()))
+    keep = body.handoff_rules.always_human is None
+    return AgentsConfigOut.of(await container.agents.save_router(actor, body.to_domain(), keep_always_human=keep))
 
 
 @router.post("/specialists", status_code=201)

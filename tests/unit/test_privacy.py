@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from uvicorn.logging import AccessFormatter
 
 from assessoria.config import Settings
+from assessoria.shared.domain.privacy import PiiKind
 from assessoria.shared.infrastructure.privacy.crypto import (
     AesGcmFieldCipher,
     CipherError,
@@ -77,8 +78,9 @@ def test_mesmo_mapa_para_varios_textos() -> None:
     [
         "cpf 529.982.247-26",  # dígito verificador errado não é CPF
         "cpf 111.111.111-11",  # todos iguais
-        "pedido 1187",
-        "pedido 12345678",
+        "pedido de 2 pares",
+        "pedido 12/03/2026",
+        "fazer um pedido",
         "CEP 58000-000",
         "chegou em 12/03/2026",
         "valor R$ 1.299,90",
@@ -93,6 +95,37 @@ def test_nao_redige_o_que_nao_e_dado_pessoal(text: str) -> None:
     result = redactor.redact(text)
     assert result.text == text
     assert not result.found
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        ("pedido 1187", "pedido [PEDIDO_1]"),
+        ("Meu pedido é o 784512.", "Meu pedido é o [PEDIDO_1]."),
+        ("pedido nº 784512", "pedido nº [PEDIDO_1]"),
+        ("Pedido #784512", "Pedido #[PEDIDO_1]"),
+        ("pedido: 784512", "pedido: [PEDIDO_1]"),
+    ],
+)
+def test_numero_de_pedido_vira_marcador(text: str, redacted: str) -> None:
+    """Fatia 2.1: o pedido vai ao modelo só como marcador (o estado guarda; o número só sai numa ferramenta)."""
+    result = redactor.redact(text)
+    assert result.text == redacted
+    assert result.restore(result.text) == text
+
+
+def test_pedido_ja_citado_vira_o_mesmo_marcador_ate_solto() -> None:
+    result = redactor.redact("meu pedido 784512", "o pedido 999999 é outro", "e o 784512, chegou?")
+    assert result.texts == ("meu pedido [PEDIDO_1]", "o pedido [PEDIDO_2] é outro", "e o [PEDIDO_1], chegou?")
+    assert result.originals(PiiKind.PEDIDO) == {"[PEDIDO_1]": "784512", "[PEDIDO_2]": "999999"}
+
+
+def test_marcador_de_um_valor_guardado_fora_do_texto() -> None:
+    """O pedido do estado da conversa ganha o marcador do mesmo mapa (o mesmo, se já apareceu)."""
+    result = redactor.redact("meu pedido 784512")
+    assert result.mark(PiiKind.PEDIDO, "784512") == "[PEDIDO_1]"
+    assert result.mark(PiiKind.PEDIDO, "555555") == "[PEDIDO_2]"
+    assert result.restore("[PEDIDO_2]") == "555555"
 
 
 def test_validadores() -> None:

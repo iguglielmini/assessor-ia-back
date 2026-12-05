@@ -4,7 +4,9 @@
                     └────────────────────────────────────────────────────┴→ guard → END
 
 - `router`: confiança de cada especialista ativo (saída estruturada), sabendo o trecho mais próximo
-  da pergunta nas bases de cada um.
+  da pergunta nas bases de cada um. Também extrai o que mudou no estado da conversa e confere as
+  regras de encaminhamento; os nós seguintes já recebem o estado atualizado. Regra que bate vai
+  direto para o `guard`, sem chamar especialista.
 - `specialist`: um nó por intenção escolhida, rodando em paralelo (`Send`). Com um assunto só,
   responde ao cliente e, com a revisão ligada, revisa a resposta no mesmo nó. Com mais de um, faz
   só o levantamento nos documentos dele. As respostas se juntam em `answers` (`operator.add`).
@@ -18,6 +20,7 @@ O que cada nó faz está no `Playbook` (camada de aplicação); aqui só fica a 
 from __future__ import annotations
 
 import operator
+from dataclasses import replace
 from typing import Annotated, Any, TypedDict, cast
 
 from langgraph.graph import END, START, StateGraph
@@ -25,6 +28,7 @@ from langgraph.types import Send
 
 from assessoria.modules.agents.application.playbook import Answer, Playbook, Route, decide
 from assessoria.modules.agents.application.ports import RunContext, RunResult, Team, Turn
+from assessoria.shared.domain.memory import apply
 
 
 class _State(TypedDict, total=False):
@@ -59,11 +63,19 @@ class LangGraphOrchestrator:
         playbook = self._playbook
 
         async def router(state: _State) -> dict[str, Any]:
-            return {"route": await playbook.route(state["team"], state["turn"], state["ctx"])}
+            turn, ctx = state["turn"], state["ctx"]
+            route = await playbook.route(state["team"], turn, ctx)
+            if turn.state is not None and ctx.now is not None:
+                # Quem responde já vê a correção desta mensagem ("na verdade é 41"). Quem grava é o
+                # módulo de conversas, depois da resposta.
+                turn = replace(turn, state=apply(turn.state, route.memory, ctx.now))
+            return {"route": route, "turn": turn}
 
         def fan_out(state: _State) -> list[Send] | str:
             route = state["route"]
-            if route.failed or (route.customer_wants_human and state["team"].router.handoff_rules.customer_asks):
+            if route.failed or route.rule is not None:
+                return "guard"
+            if route.customer_wants_human and state["team"].router.handoff_rules.customer_asks:
                 return "guard"
             tasks = [
                 Send(

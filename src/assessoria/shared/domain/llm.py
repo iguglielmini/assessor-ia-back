@@ -52,6 +52,12 @@ class LlmRequest:
     schema: dict[str, Any] | None = None
     max_tokens: int = 1024
     effort: Effort = Effort.LOW
+    #: Cache do começo do pedido (memória da conversa, regra 5). Quantos caracteres do `system` não
+    #: mudam entre mensagens (regras e instruções; o estado vem depois) e quantas mensagens do começo
+    #: são o histórico. Zero nos dois: sem cache. O provedor que tem cache explícito (Anthropic) marca
+    #: esses dois pontos; os outros ignoram (o Gemini e a OpenAI fazem cache sozinhos, pelo prefixo).
+    cache_system: int = 0
+    cache_messages: int = 0
 
 
 @dataclass(frozen=True, slots=True)

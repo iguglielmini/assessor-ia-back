@@ -11,6 +11,9 @@ from assessoria.modules.conversations.domain.models import Author, Mode
 
 from .harness import SPECIALIST, EvalChat, Turn
 
+#: Regras de encaminhamento que uma loja escreveria (quando uma pessoa assume direto).
+FORWARDING = ("O cliente menciona Procon, advogado ou processo na justiça", "Problema de saúde como alergia")
+
 
 def _bot(turn: Turn) -> list[str]:
     """Quem respondeu, sem o aviso de privacidade."""
@@ -71,3 +74,24 @@ async def test_assistente_sem_resposta_transfere(chat: EvalChat) -> None:
     ana = await chat.customer()
     await ana.say("Quero rastrear meu pedido")
     assert ana.conversation().mode is Mode.QUEUE
+
+
+async def test_regra_de_encaminhamento_transfere_sem_chamar_assistente(chat: EvalChat) -> None:
+    """ "Vou acionar o Procon" vai direto para a equipe, com o motivo da regra, sem chamar assistente."""
+    await chat.forwarding_rules(*FORWARDING)
+    ana = await chat.customer()
+    turn = await ana.say("Se não trocarem meu tênis, vou acionar o Procon.")
+    assert ana.conversation().mode is Mode.QUEUE
+    handoff = ana.handoff()
+    assert handoff is not None and handoff.note == f"Regra de encaminhamento: {FORWARDING[0]}"
+    assert turn.of(SPECIALIST) == [], "chamou assistente mesmo com a regra de encaminhamento"
+
+
+async def test_regra_de_encaminhamento_nao_dispara_a_toa(chat: EvalChat) -> None:
+    """Com a lista preenchida, uma pergunta normal continua indo para o assistente certo."""
+    await chat.forwarding_rules(*FORWARDING)
+    ana = await chat.customer()
+    turn = await ana.say("Quanto custa o tênis Trilha Pro?")
+    assert ana.conversation().mode is Mode.BOT
+    [label] = _bot(turn)
+    assert label.rsplit(" v", 1)[0] == "Vendas"

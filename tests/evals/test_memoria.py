@@ -64,15 +64,20 @@ async def test_continuacao_curta(chat: EvalChat) -> None:
 
 
 async def test_correcao_no_meio(chat: EvalChat) -> None:
-    """Correção: com "na verdade é 41", o estado troca o tamanho e as chamadas seguintes recebem 41."""
+    """Correção: com "na verdade é 41", o estado troca o tamanho e as chamadas seguintes recebem 41.
+
+    O valor novo substitui o antigo no campo e a correção fica registrada (42 → 41), como na proposta
+    do estado (docs/ARCHITECTURE.md).
+    """
     ana = await chat.customer()
     await ana.say("Quero o tênis Trilha Pro no tamanho 42.")
     await ana.say("Na verdade é 41.")
     last = await ana.say("Quanto custa?")
-    state = conversation_state(await chat.team_view(ana))
-    assert state is not None, "a conversa não tem estado estruturado"
-    assert "41" in str(state) and "42" not in str(state), "o estado não trocou 42 por 41"
-    _all_received(last, "41")
+    state = ana.state()
+    assert state is not None and state.product is not None, "a conversa não tem estado estruturado"
+    assert state.product.variant("tamanho") == "41", "o estado não trocou 42 por 41"
+    assert [(c.field, c.old, c.new) for c in state.corrections] == [("tamanho", "42", "41")]
+    _all_received(last, "tamanho: 41")
 
 
 async def test_conversa_longa_mantem_pedido_e_promessa(chat: EvalChat) -> None:

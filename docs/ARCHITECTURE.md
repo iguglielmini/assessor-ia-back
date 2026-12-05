@@ -205,7 +205,8 @@ saída estruturada, regras de transbordo) fica no `Playbook`, na camada de aplic
 - **Rascunho e publicação.** Recepção e assistentes são editados como rascunho. Colocar no ar grava uma **foto imutável** do conjunto (`agent_publications`, versão 1, 2, 3…). O atendimento usa só a última versão publicada, então o roteador nunca aponta para um assistente fora do ar. O estado de cada item (`new`, `changed`, `published`) vem da comparação entre o rascunho e essa foto.
 - **Consulta de busca** (decisão 0011): quando algum assistente tem bases, uma chamada curta da etapa `router` reescreve a mensagem como consulta de busca (histórico resolvido, termos de documento). A Recepção e os assistentes buscam com ela; se falhar, com o texto do cliente.
 - **Dicas pelo conteúdo** (decisão 0011): antes do roteador, `KnowledgeSearch.peek` busca a consulta nas bases de cada assistente ativo (um embedding só) e passa ao roteador o trecho mais próximo de cada um. A dica é o pedaço de 400 caracteres do trecho com mais palavras da pergunta (sem acento e sem espaços), não o começo dele. Se a busca falhar, o roteador segue sem dicas.
-- **Roteador** (etapa `router`, esforço baixo): recebe nome, intenção, exemplos e a dica das bases de cada assistente **ativo** e devolve, por saída estruturada, `[{agentId, confidence}]` e `customerWantsHuman`. Escolhe até `maxIntentsPerMessage` assistentes acima de `confidenceThreshold`.
+- **Roteador** (etapa `router`, esforço baixo): recebe nome, intenção, exemplos e a dica das bases de cada assistente **ativo** e devolve, por saída estruturada, `[{agentId, confidence}]` e `customerWantsHuman`. Escolhe até `maxIntentsPerMessage` assistentes acima de `confidenceThreshold`. Na mesma chamada, extrai para o estado da conversa o produto, as variações e as correções do cliente (`product`, `corrections`; seção "Memória da conversa").
+- **Regras de encaminhamento** (`handoffRules.alwaysHuman`, fatia 2.1): lista curta escrita pela empresa de quando uma pessoa assume direto ("menciona Procon ou advogado", "assunto de saúde"), **até 10 regras de até 120 caracteres**, sem repetir (validado no domínio, `invalid_router`). São diferentes das **regras de conduta** (como falar), que continuam só no assistente, na junta e na revisão. A Recepção recebe só essa lista, no `system`, e devolve `handoffRule` (o número da regra que bateu, 0 se nenhuma; o campo só existe no esquema quando há regras). Quando bate, a conversa vai para a equipe **sem chamar assistente** (`HandoffKind.RULE_MATCH`, "Regra de encaminhamento: {regra}"). A revisão continua como segunda barreira, sem mudança. A lista vai na foto publicada, como o resto da Recepção.
 - **Especialistas** (etapa `specialists`, esforço médio), em paralelo: respondem com as **regras de conduta** (`guidelines`, inteiras em todo prompt), as próprias instruções ("como agir com o cliente") e os trechos das suas bases, e devolvem `{answer, answered, needsHuman}`.
 - **Vários assuntos: uma resposta só** (`combine`). Com mais de um especialista escolhido, cada um só faz o levantamento do que os documentos dele dizem (sem falar com o cliente) e um passo da etapa `specialists` junta tudo numa resposta única: se o cliente pediu uma comparação, compara. A parte sai assinada "A + B" (`agentId: null`), com as fontes de todos sem repetir. A revisão roda uma vez, na resposta final. Se a junta falhar, cada especialista aparece separado e a execução registra `compose_unavailable`. Se nenhum achou nada, sai uma mensagem só (e o transbordo `no_answer`, se ligado). O agente pode levar até cerca de 30 s.
 - **Revisão** (`reviewAnswers`, ligada por padrão): depois de cada assistente, outra chamada da etapa `specialists` confere a resposta contra as regras de conduta e contra os trechos que ela usou, e devolve `ok`, `rewrite` (resposta corrigida, sem o que não tem base) ou `handoff` (só quando uma regra seria ferida; pergunta ampla não é motivo: o assistente responde os casos principais e pergunta qual é o do cliente). Falha na revisão deixa passar a resposta original (passo `review_unavailable`).
@@ -215,6 +216,7 @@ saída estruturada, regras de transbordo) fica no `Playbook`, na camada de aplic
 |---|---|---|---|
 | Modelo falhou e `toolFailure` ligado | transfere | Falha ao consultar o modelo | `no_answer` |
 | Modelo falhou e `toolFailure` desligado | pede para mandar de novo | | |
+| Uma regra de encaminhamento bateu (`HandoffKind.RULE_MATCH`), sem chamar assistente | transfere | Regra de encaminhamento: {regra} | `other` |
 | Cliente pediu uma pessoa (pela intenção) e `customerAsks` ligado | transfere | Cliente pediu uma pessoa | `customer_requested` |
 | Nenhuma intenção e `fallback = handoff` | transfere | Assunto não identificado | `no_answer` |
 | Nenhuma intenção pela N-ésima vez seguida (`misunderstandings`) | transfere | Não entendeu N vezes seguidas | `no_answer` |
@@ -227,7 +229,8 @@ saída estruturada, regras de transbordo) fica no `Playbook`, na camada de aplic
 - **Cada execução** vira uma linha em `agent_runs` (versão, se foi teste, resultado, motivo, intenções com a confiança, passos, latência, erro), **sem texto**. É a base do Painel na fatia 5.
 - **Simulador** (`POST /agents/test`, `agents:test`): roda o mesmo grafo no rascunho ou no publicado e responde na hora. O front menciona `run_id` + consulta, mas o contrato atual já é síncrono. A conversa de teste também é redigida antes do modelo.
 - **Conversa social:** o roteador também devolve `social` (`greeting`, `thanks`, `goodbye` ou `none`). Mensagem só social é respondida pela própria Recepção, sem chamar assistente (`outcome: greeted`). No primeiro contato ela diz em que pode ajudar (os nomes dos assistentes ativos); no simulador, abre antes com a apresentação do aviso de privacidade (`AssistantIntro`, lida das Configurações do chat), porque no atendimento de verdade esse aviso já sai antes, pelo módulo de conversas. "Oi, quanto custa?" não é social: vai para os assistentes.
-- **Ordem do prompt** (memória da conversa, regra 5; passo 2 da fatia 2.1). O `system` leva só o que se repete entre mensagens: regras de conduta, papel e instruções da etapa, formato. Nas mensagens vêm o histórico, depois uma mensagem de contexto desta pergunta (abre com `CONTEXT_HEADER`: "Contexto desta mensagem (da empresa, não é o cliente falando)") e por último a mensagem do cliente, sozinha. O contexto é o que muda a cada mensagem: a dica das bases na Recepção, os trechos no assistente, os levantamentos na junta. Na revisão, o novo é a resposta proposta: histórico com a mensagem do cliente, os trechos usados e a resposta. O estado estruturado (passo 3) entra entre as instruções e o histórico.
+- **Ordem do prompt** (memória da conversa, regra 5; passo 2 da fatia 2.1). O `system` leva só o que se repete entre mensagens: regras de conduta, papel e instruções da etapa, formato. Nas mensagens vêm o histórico, depois uma mensagem de contexto desta pergunta (abre com `CONTEXT_HEADER`: "Contexto desta mensagem (da empresa, não é o cliente falando)") e por último a mensagem do cliente, sozinha. O contexto é o que muda a cada mensagem: a dica das bases na Recepção, os trechos no assistente, os levantamentos na junta. Na revisão, o novo é a resposta proposta: histórico com a mensagem do cliente, os trechos usados e a resposta. O estado estruturado (passo 3) entra no fim do `system`, depois das regras e instruções e antes do histórico, em toda chamada (consulta de busca, Recepção, assistente, junta e revisão).
+- **Cache do começo do pedido** (passo 3). O pedido marca até onde o `system` não muda (`cache_system`: regras e instruções; o estado vem depois) e quantas mensagens são histórico (`cache_messages`). O adaptador da Anthropic transforma isso em dois `cache_control`: no bloco fixo do `system` e na última mensagem do histórico. Vale para **assistente, junta e revisão**. A Recepção não marca: na configuração de demonstração ela roda no Gemini, que faz **cache implícito** sozinho pelo prefixo (ligado por padrão do Gemini 2.5 em diante). O mínimo para o cache implícito, conferido em 2026-12-05 na documentação do Gemini ([caching](https://ai.google.dev/gemini-api/docs/caching)), é de **4.096 tokens** nos modelos Gemini 3.x e 4 (2.048 no 2.5): uma Recepção com conversa curta fica abaixo disso e não usa cache. Na Anthropic, o mínimo para Opus, Sonnet e Haiku 5.5 é de 512 tokens. Atenção: o padrão do código para a etapa `router` (`DEFAULT_STAGES`) ainda é o Claude Opus 5.5, e nesse caso a Recepção roda sem cache explícito.
 - **Formatação das respostas:** os assistentes escrevem com parágrafos curtos, listas (`- `, `1. `) e `**negrito**`; a revisão mantém a formatação. O front mostra isso com `RichText` (sem HTML). O Telegram recebe HTML; o WhatsApp recebe `*x*`.
 - **Nada publicado:** no atendimento, a conversa vai para a fila ("Nenhum agente no ar").
 - **Sugerir com IA** (`POST /agents/suggest`, `agents:manage`): lê o começo dos documentos válidos das bases (`ChunkRepository.sample`) e devolve `{intent, examples}` (até 6). Erros: `422 no_bases`, `422 no_documents`, `503 suggestion_unavailable`.
@@ -267,20 +270,31 @@ pelo índice cego (sem guardar o telefone em claro) e recebe o contexto da últi
 dentro do prazo de retenção da empresa. E quem da equipe assume uma conversa precisa ver o que o
 agente já sabe, senão o cliente repete tudo, que é o pior momento para isso acontecer.
 
-### Estado estruturado (proposta, fatia 2.1)
+### Estado estruturado (fatia 2.1, passo 3)
 
-Um registro por conversa, guardado **cifrado** (`FieldCipher`, regra 4 da LGPD), porque tem texto
-do cliente. Vai no estado do LangGraph e nunca vai para `agent_runs`, `llm_usage` nem Langfuse.
-Os valores de texto já estão redigidos (marcadores como `[CPF_1]`).
+Um registro por conversa (`conversation_states`, migração `0008`), guardado inteiro num campo
+**cifrado** (`data_enc`, contexto `conversation_states.data:<conversa>`), porque tem texto do cliente
+e o número do pedido. O tipo fica em `shared/domain/memory.py` (conversas guarda, agentes usa). Vai no
+`Turn` do LangGraph e nunca vai para `agent_runs`, `llm_usage` nem Langfuse.
+
+Como circula:
+
+1. `CustomerChatService` lê o estado e, se o cliente citou um pedido na mensagem, guarda o número (regra).
+2. O estado é **redigido junto com o histórico** (mesmo mapa: o mesmo dado vira o mesmo marcador nos dois) e
+   o pedido vai só como marcador (`Redaction.mark`). O agente nunca vê o número.
+3. A Recepção extrai o que mudou; o grafo já passa o estado atualizado aos assistentes da mesma mensagem.
+4. A execução devolve o que aprendeu (`RunResult.memory`: assunto, produto, correções e promessas da
+   resposta enviada). O chat desfaz os marcadores e aplica as regras de `apply`; o transbordo entra como
+   ação feita pelo sistema (`record_done`). Em repouso, os valores são os de verdade, cifrados.
 
 | Campo | Tipo | Quem atualiza |
 |---|---|---|
 | `topic` | `{agent_id: str, label: str} \| None`: assunto atual | regra: o assistente de maior confiança escolhido pela Recepção |
-| `product` | `{name: str, variants: dict[str, str]} \| None`: produto e variações (cor, tamanho, modelo) | modelo pequeno (extração estruturada junto da Recepção) |
-| `order` | `str \| None`: o **marcador** do `PiiRedactor` (`[PEDIDO_1]`), nunca o número. O valor real fica cifrado e só é resolvido dentro de uma ferramenta; a tela mostra mascarado | regra: o redator reconhece o número no texto do cliente |
+| `product` | `{name: str, variants: dict[str, str]} \| None`: produto e variações (cor, tamanho, modelo) | a Recepção, na mesma chamada que escolhe o assunto (sem chamada a mais). Outro produto substitui o anterior |
+| `order` | `str \| None`: em repouso, o número (cifrado com o resto do estado); para o modelo, **só o marcador** (`[PEDIDO_1]`), dado na hora com o mesmo mapa do histórico; para a equipe, mascarado (`•••512`). O número só sai numa ferramenta | regra: o redator reconhece o número no texto do cliente (`PiiKind.PEDIDO`) |
 | `cart` | `list[{product: str, variants: dict[str, str], quantity: int}]` | **só ferramenta** (regra), nunca extração de modelo. Na fatia 2.1 o campo existe e fica vazio até as ferramentas de carrinho |
-| `commitments` | `list[{kind: "promised" \| "done", what: str, by: str, at: datetime}]`: ações prometidas ou feitas | regra para as feitas pelo sistema (transbordo, link enviado); modelo pequeno para promessas na resposta do assistente |
-| `corrections` | `list[{field: str, old: str, new: str, at: datetime}]`: correções do cliente | modelo pequeno; a regra aplica: o valor novo substitui o antigo no campo e a correção fica registrada |
+| `commitments` | `list[{kind: "promised" \| "done", what: str, by: str, at: datetime}]`: ações prometidas ou feitas (até 20) | regra para as feitas pelo sistema (transbordo); para as promessas, o próprio assistente (ou a junta) lista em `promises`, na mesma saída estruturada da resposta. Só entram as da resposta que foi de fato enviada |
+| `corrections` | `list[{field: str, old: str, new: str, at: datetime}]`: correções do cliente (até 20) | a Recepção extrai; a regra aplica: o valor novo substitui o antigo no campo e a correção fica registrada. Variação que muda de valor no mesmo produto (42 → 41) também vira correção, uma vez só |
 | `summary` | `str \| None`: resumo das mensagens antigas, só de texto redigido | modelo pequeno, só quando o histórico passar do teto |
 | `summarized_until` | `str \| None`: id da última mensagem que entrou no resumo | regra |
 | `updated_at` | `datetime` | regra |
@@ -325,7 +339,8 @@ Casos:
 A memória vence; estes pontos precisam mudar na fatia que implementar a memória:
 
 - `customer_chat.py` manda ao agente só as **últimas 20 mensagens** (`HISTORY_SIZE = 20`): compacta por número de mensagens e descarta as antigas sem resumo (regras 3 e 4).
-- Não existe estado estruturado, resumo, contexto do cliente que volta (cada conversa aberta começa sem o histórico da anterior) nem estado no transbordo (regras 2, 7 e 8).
+- Não existe resumo (o campo `summary` existe e fica vazio até o passo 4), contexto do cliente que volta (cada conversa aberta começa sem o histórico da anterior) nem estado na tela da equipe (regras 4, 7 e 8). O estado já é gravado, com o transbordo registrado nele, mas `GET /conversations/{id}` ainda não o devolve.
+- O simulador não tem estado (cada teste é uma conversa nova, sem `conversation_states`).
 - O simulador limita a conversa de teste a 40 mensagens (`MAX_TEST_HISTORY`), então não exercita a compactação. Decisão: o limite fica; o simulador passa a aceitar uma **conversa de exemplo pronta** (fixture) para testar conversas longas.
 
 ## Inteligência artificial (fatia 2)
@@ -509,7 +524,7 @@ anonimizar os dados de um cliente (direitos do titular) vão para um `modules/pr
 
 | Porta | Adaptador | Onde é usada hoje |
 |---|---|---|
-| `PiiRedactor` | regex com dígito verificador: CPF, CNPJ, cartão (Luhn), telefone brasileiro, e-mail | antes do agente (atendimento e simulador); documentos (CPF e cartão); perguntas sem resposta no Painel; filtro de logs |
+| `PiiRedactor` | regex com dígito verificador: CPF, CNPJ, cartão (Luhn), telefone brasileiro, e-mail; número de pedido só com a palavra "pedido" antes (fatia 2.1) | antes do agente (atendimento e simulador); documentos (CPF e cartão); perguntas sem resposta no Painel; filtro de logs |
 | `FieldCipher` | AES-256-GCM no formato `v1:` + base64, com o contexto `tabela.coluna:id` como dado associado | todo texto do cliente em repouso; chaves dos provedores de IA; arquivo original e trechos dos documentos |
 | `BlindIndex` | HMAC-SHA256 de `empresa:canal` + identificador normalizado | achar o contato pelo telefone ou id |
 | `AuditLog` | tabela `audit_events`, só de inserção (um gatilho no banco recusa `UPDATE` e `DELETE`) | abrir conversa |
@@ -519,6 +534,7 @@ anonimizar os dados de um cliente (direitos do titular) vão para um `modules/pr
 | `contacts` | identificador no canal, nome | `handle_index` | canal, datas, quando recebeu o aviso |
 | `messages` | texto | | autor, nome de quem da equipe escreveu, rótulo do agente, data |
 | `handoffs` | nota | | origem, motivo, quem pediu, para quem foi |
+| `conversation_states` | o estado inteiro (`data_enc`: produto, pedido, promessas, correções, resumo) | | conversa, empresa, data da última mudança |
 | `widget_sessions` | (só o SHA-256 do token) | | |
 | `audit_events` | nunca guarda conteúdo | | quem, quando, ação, conversa, contato, motivo |
 | `ai_provider_keys` | chave do provedor | | provedor, quando foi validada |
@@ -528,7 +544,7 @@ anonimizar os dados de um cliente (direitos do titular) vão para um `modules/pr
 | `document_chunks` | texto do trecho (já sem CPF e cartão) | | vetor de busca, modelo que gerou |
 
 - **Chaves:** `FIELD_CIPHER_KEY` e `BLIND_INDEX_KEY`, com 32 bytes em base64 e diferentes entre si. Em produção a API não sobe sem elas; fora de produção usa chaves fixas de desenvolvimento. Um texto cifrado copiado para outra linha ou coluna não decifra.
-- **Agente:** recebe só texto redigido (`[CPF_1]`, `[TELEFONE_1]`…), com o histórico redigido pelo mesmo mapa, no atendimento e no simulador. O prompt pede para repetir o marcador, nunca adivinhar o valor. Os marcadores são desfeitos na resposta, dentro da API. As diretrizes e instruções da empresa vão sem redação, porque são texto da empresa.
+- **Agente:** recebe só texto redigido (`[CPF_1]`, `[TELEFONE_1]`, `[PEDIDO_1]`…), com o histórico e o estado da conversa redigidos pelo mesmo mapa, no atendimento e no simulador. Número de pedido em documento da empresa continua no trecho e não gera o aviso de dado pessoal. O prompt pede para repetir o marcador, nunca adivinhar o valor. Os marcadores são desfeitos na resposta, dentro da API. As diretrizes e instruções da empresa vão sem redação, porque são texto da empresa.
 - **Transferência internacional (regra 9):** nenhum provedor roda no Brasil. Cada chamada grava provedor e região em `llm_usage`: a região informada pela resposta (Anthropic) ou a padrão do provedor.
 - **Logs:** todo registro passa pelo redator (`LogRecordFactory`), inclusive o texto das exceções. Mesmo assim, não logue conteúdo.
 - **Auditoria:** abrir uma conversa com texto registra quem, quando e qual contato, **no máximo uma vez a cada 30 minutos** por pessoa e conversa, porque a tela atualiza a conversa aberta a cada 5 segundos. Abrir uma conversa da fila, que vem sem texto, não registra.
@@ -589,10 +605,12 @@ A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 - Mensagens de validação do Pydantic (`details`) ainda em inglês; o `message` principal já é em português.
 - Langfuse em produção: trocar todos os segredos do compose (`LANGFUSE_SALT`, `LANGFUSE_ENCRYPTION_KEY`, `LANGFUSE_NEXTAUTH_SECRET`, senhas do Postgres, ClickHouse, Redis e MinIO, login inicial), HTTPS na frente da tela e retenção dos dados no Langfuse (decisão 0015).
 - Admin global da plataforma: hoje o administrador pertence à empresa (MVP com um painel por empresa).
-- **Cache do prefixo na Anthropic.** A ordem nova deixa o começo do pedido igual entre mensagens, mas o adaptador da Anthropic ainda não pede cache (`cache_control`); sem isso, a economia não acontece nela. Ativar e medir em `llm_usage` (hoje a leitura do cache já entra na soma de tokens de entrada).
+- **Custo com cache.** O cache da Anthropic está ligado para assistente, junta e revisão (passo 3), mas `llm_usage` soma tudo como entrada comum (sem cache, lido do cache e gravado no cache) e calcula o custo pelo preço cheio. Na Anthropic, ler do cache custa uma fração do preço de entrada e gravar custa um pouco mais; o custo real fica abaixo do mostrado. Separar `cached_input_tokens` em `llm_usage` e no cálculo, e medir a taxa de acerto.
+- **Recepção com o modelo padrão.** A etapa `router` tem como padrão o Claude Opus 5.5, que fica sem cache explícito porque a Recepção não marca `cache_control` (combinado para a demonstração, que roda no Gemini). Se a empresa ficar no padrão, decidir se a Recepção também marca o cache.
 - **`make eval-real` (fatia 2.1, depois do passo 5):** os casos de `tests/evals` medem o contexto com o modelo falso. Medir a resposta ("e no azul?" vai para o produto certo, "41" aparece na resposta) exige um provedor de verdade. Será um alvo opcional, rodado à mão antes de cada versão, com **teto de gasto por execução** e um **subconjunto dos casos**. **Nunca no CI.**
 - **Rota para encerrar conversa** (modo `closed`). Hoje o `make eval` encerra a conversa mudando direto o banco em memória (caso do cliente que volta).
 - **Reconhecer o visitante do widget que volta.** Hoje cada sessão do chat do site é um contato novo, sem identificador; reconhecer exigiria um identificador persistente no navegador, com **consentimento por cookie** (LGPD). Até lá, o cliente que volta só é reconhecido no Telegram e no WhatsApp.
+- **Contrato com o front: regras de encaminhamento** (fatia 2.1, passo 3). A API já aceita e devolve `handoffRules.alwaysHuman: string[]` em `GET /agents` e `PUT /agents/router`; sem o campo no `PUT` (o front de hoje), a lista salva fica como está. Falta no front: o campo no `handoffRulesSchema` (`z.array(z.string().max(120)).max(10)`), o padrão `[]` no mock (`DEFAULT_ROUTER` de `mock/agents.ts`), a regra no simulador do mock (antes do pedido de pessoa: transfere com "Regra de encaminhamento: {regra}") e, no bloco "Precisa de uma pessoa" da tela de Agentes, uma lista editável "Passar direto para uma pessoa quando…" abaixo das caixas, com o aviso de que vale antes de qualquer assistente.
 - **Contrato com o front para a memória da conversa:** mostrar o estado e o carrinho na tela de Conversas quando a conversa chega à equipe (formato na resposta de `GET /conversations/{id}`, a definir junto com o mock do front). Quem pode ver segue as regras da caixa: o funcionário só depois de assumir.
 
 ## Ideias de melhoria

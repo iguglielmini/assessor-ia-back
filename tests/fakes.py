@@ -76,6 +76,7 @@ from assessoria.shared.domain.llm import (
     ModelUnavailable,
     Stage,
 )
+from assessoria.shared.domain.memory import ConversationState
 from assessoria.shared.domain.privacy import AuditAction, AuditEvent
 from assessoria.shared.domain.telemetry import CallOutcome, CallStart, RunOutcome, RunStart
 
@@ -208,6 +209,7 @@ class ConversationStore:
     conversations: dict[str, Conversation] = field(default_factory=dict)
     messages: dict[str, Message] = field(default_factory=dict)
     handoffs: dict[str, Handoff] = field(default_factory=dict)
+    states: dict[str, ConversationState] = field(default_factory=dict)
 
     def copy(self) -> ConversationStore:
         return ConversationStore(
@@ -217,6 +219,7 @@ class ConversationStore:
             dict(self.conversations),
             dict(self.messages),
             dict(self.handoffs),
+            dict(self.states),
         )
 
 
@@ -347,6 +350,17 @@ class _Handoffs:
             self._d[latest.id] = replace(latest, taken_at=at)
 
 
+class _States:
+    def __init__(self, d: dict[str, ConversationState]) -> None:
+        self._d = d
+
+    async def get(self, conversation_id: str) -> ConversationState | None:
+        return self._d.get(conversation_id)
+
+    async def save(self, company_id: str, conversation_id: str, state: ConversationState) -> None:
+        self._d[conversation_id] = state
+
+
 class MemoryConversationUnitOfWork:
     """Como o `MemoryUnitOfWork`: grava numa cópia e só publica no commit."""
 
@@ -361,6 +375,7 @@ class MemoryConversationUnitOfWork:
         self.conversations = _Conversations(self._work.conversations, self._work.handoffs)
         self.messages = _Messages(self._work.messages)
         self.handoffs = _Handoffs(self._work.handoffs)
+        self.states = _States(self._work.states)
         return self
 
     async def __aexit__(
@@ -369,7 +384,7 @@ class MemoryConversationUnitOfWork:
         return None
 
     async def commit(self) -> None:
-        for name in ("chat_settings", "contacts", "widget_sessions", "conversations", "messages", "handoffs"):
+        for name in ("chat_settings", "contacts", "widget_sessions", "conversations", "messages", "handoffs", "states"):
             setattr(self._store, name, dict(getattr(self._work, name)))
 
 
@@ -793,8 +808,56 @@ def _compose(request: LlmRequest) -> LlmResult:
         if not text.startswith("(")
     ]
     answer = "\n\n".join(f"Sobre {name.lower()}: {text}" for name, text in found)
-    data = {"answer": answer, "answered": bool(found)}
+    data = {"answer": answer, "answered": bool(found), "promises": []}
     return LlmResult(json.dumps(data, ensure_ascii=False), input_tokens=700, output_tokens=80, data=data)
+
+
+#: Produtos da Aurora que a Recepção falsa reconhece, sem acento → como o cliente escreve.
+_PRODUCTS = {
+    "trilha pro": "Trilha Pro",
+    "trilha lite": "Trilha Lite",
+    "sandalia brisa": "Sandália Brisa",
+    "bota serra": "Bota Serra",
+    "corrida leve": "Corrida Leve",
+}
+_COLORS = ("azul", "grafite", "preto", "preta", "branco", "branca", "areia", "vermelho", "verde")
+_SIZE = re.compile(r"\b(?:tamanho|numero|no|n)\s+(\d{2})\b")
+_CORRECTION = re.compile(r"\bna verdade (?:e|eh|quero|prefiro)?\s*(?:o |a |no |na |tamanho |cor )*(\w+)")
+_STATE_PRODUCT = re.compile(r"^- produto: (.+?)(?: \(|$)", re.M)
+#: Palavras de regra que não bastam sozinhas para dizer que a mensagem trata dela.
+_RULE_STOPWORDS = frozenset({"cliente", "menciona", "problema", "produto", "assunto", "causado", "quando", "sobre"})
+_RULE_LINE = re.compile(r"^(\d+)\. (.+)$", re.M)
+
+
+def _memory(request: LlmRequest, text: str) -> dict[str, object]:
+    """O que a Recepção falsa extrai para o estado: produto, variações e correções."""
+    name = next((proper for key, proper in _PRODUCTS.items() if key in text), "")
+    variants = [{"name": "cor", "value": c} for c in _COLORS if re.search(rf"\b{c}\b", text)][:1]
+    variants += [{"name": "tamanho", "value": m} for m in _SIZE.findall(text)][:1]
+    corrections: list[dict[str, str]] = []
+    fix = _CORRECTION.search(text)
+    if fix:
+        value = fix.group(1)
+        corrections.append({"field": "tamanho" if value.isdigit() else "cor", "value": value})
+    if not name and (variants or corrections):
+        # Continuação ("e no azul?", "na verdade é 41"): o produto é o que está no estado.
+        found = _STATE_PRODUCT.search(request.system)
+        name = found.group(1) if found else ""
+    if not name:
+        variants = []
+    return {"product": {"name": name, "variants": variants}, "corrections": corrections}
+
+
+def _forwarding_rule(request: LlmRequest, text: str) -> int:
+    """Número da regra de encaminhamento que a mensagem atende (0 = nenhuma), por palavra marcante."""
+    if "Regras de encaminhamento da empresa" not in request.system:
+        return 0
+    block = request.system.split("Regras de encaminhamento da empresa", 1)[1].split("Em handoffRule", 1)[0]
+    for number, rule in _RULE_LINE.findall(block):
+        words = {w for w in re.findall(r"[a-z]{5,}", _plain(rule)) if w not in _RULE_STOPWORDS | _STOPWORDS}
+        if any(re.search(rf"\b{w}\b", text) for w in words):
+            return int(number)
+    return 0
 
 
 def brain(model_id: str, request: LlmRequest) -> LlmResult:
@@ -828,7 +891,10 @@ def brain(model_id: str, request: LlmRequest) -> LlmResult:
             "intents": [] if social != "none" else intents,
             "customerWantsHuman": bool(_PERSON.search(text)),
             "social": social,
+            **_memory(request, text),
         }
+        if "handoffRule" in properties:
+            data["handoffRule"] = _forwarding_rule(request, text)
     else:
         answer = next((a for k, a in CANNED.items() if k in text), None)
         sources: list[int] = []
@@ -846,6 +912,7 @@ def brain(model_id: str, request: LlmRequest) -> LlmResult:
             "answered": answer is not None,
             "needsHuman": "rastrear" in text,
             "sources": sources,
+            "promises": [] if answer else ["confirmar com a equipe"],
         }
     return LlmResult(json.dumps(data, ensure_ascii=False), input_tokens=500, output_tokens=40, data=data)
 
