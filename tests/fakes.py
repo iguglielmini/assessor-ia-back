@@ -740,8 +740,13 @@ def _plain(text: str) -> str:
 OCR_TEXT = "Vitrine Aurora: Sandália Brisa por R$ 189,90 e Bota Serra por R$ 459,90."
 
 
-# "- id: a_1 ... trecho mais próximo nas bases dele (Título): «texto»"
-_HINT = re.compile(r"- id: (\S+)\n(?:  .+\n){3}  trecho mais próximo nas bases dele \([^)]*\): «([^»]*)»")
+# "- id: a_1\n  trecho mais próximo nas bases dele (Título): «texto»" (vem junto da mensagem, não no system)
+_HINT = re.compile(r"- id: (\S+)\n  trecho mais próximo nas bases dele \([^)]*\): «([^»]*)»")
+
+
+def request_context(request: LlmRequest) -> str:
+    """O system e as mensagens antes da última: onde ficam regras, histórico e o contexto da mensagem."""
+    return "\n".join([request.system, *(m.text for m in request.messages[:-1])])
 
 
 def _review(request: LlmRequest) -> LlmResult:
@@ -776,13 +781,17 @@ _SOCIAL = (
 
 
 _LEVANTAMENTO = re.compile(
-    r"### (.+?) \(atende:.*?\nO que levantou:\n(.*?)(?=\nTrechos que ele usou|\n\n### |\n\nJunte)", re.S
+    r"### (.+?) \(atende:.*?\nO que levantou:\n(.*?)(?=\nTrechos que ele usou|\n\n### |\n\nJunte|\Z)", re.S
 )
 
 
 def _compose(request: LlmRequest) -> LlmResult:
     """Junta os levantamentos numa resposta só, um parágrafo por assunto, como o modelo faria."""
-    found = [(name, text.strip()) for name, text in _LEVANTAMENTO.findall(request.system) if not text.startswith("(")]
+    found = [
+        (name, text.strip())
+        for name, text in _LEVANTAMENTO.findall(request_context(request))
+        if not text.startswith("(")
+    ]
     answer = "\n\n".join(f"Sobre {name.lower()}: {text}" for name, text in found)
     data = {"answer": answer, "answered": bool(found)}
     return LlmResult(json.dumps(data, ensure_ascii=False), input_tokens=700, output_tokens=80, data=data)
@@ -806,7 +815,7 @@ def brain(model_id: str, request: LlmRequest) -> LlmResult:
         return _compose(request)
     if "intents" in properties:
         intents = []
-        hints = dict(_HINT.findall(request.system))
+        hints = dict(_HINT.findall(request_context(request)))
         for agent_id, _, intent, examples in _AGENT_BLOCK.findall(request.system):
             # Como o modelo de verdade, a Recepção também enxerga o trecho mais próximo das bases.
             topic = f"{intent} {examples} {hints.get(agent_id, '')}"
@@ -823,7 +832,7 @@ def brain(model_id: str, request: LlmRequest) -> LlmResult:
     else:
         answer = next((a for k, a in CANNED.items() if k in text), None)
         sources: list[int] = []
-        lines = request.system.splitlines()
+        lines = request_context(request).splitlines()
         # Com trechos dos documentos, responde com a primeira frase do trecho mais próximo e o cita.
         first = next((n for n, line in enumerate(lines) if line.startswith("[1] ")), None)
         if answer is None and first is not None and first + 1 < len(lines):

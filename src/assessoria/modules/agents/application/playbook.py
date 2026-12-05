@@ -123,8 +123,20 @@ class Answer:
         return " + ".join(m.draft.name for m in members)
 
 
-def _messages(turn: Turn) -> tuple[LlmMessage, ...]:
+#: Abre a mensagem com o contexto desta pergunta, para o modelo não tomar os trechos pela fala do cliente.
+CONTEXT_HEADER = "Contexto desta mensagem (da empresa, não é o cliente falando):"
+
+
+def _messages(turn: Turn, context: str = "") -> tuple[LlmMessage, ...]:
+    """Histórico, o contexto desta mensagem (trechos, dicas, levantamentos) e a mensagem nova, nesta ordem.
+
+    Memória da conversa, regra 5 (CLAUDE.md): o que muda a cada mensagem vem **depois** do histórico.
+    Regras, instruções (no `system`) e histórico se repetem de uma mensagem para a próxima e ficam no
+    começo do pedido, que o provedor pode reaproveitar do cache. A mensagem do cliente vem sozinha, por último.
+    """
     lines = [LlmMessage("user" if line.role == "customer" else "assistant", line.text) for line in turn.history]
+    if context:
+        lines.append(LlmMessage("user", f"{CONTEXT_HEADER}\n\n{context.strip()}"))
     return (*lines, LlmMessage("user", turn.text))
 
 
@@ -252,9 +264,12 @@ def router_request(
     focus = f"{turn.text} {search_query}"
     agents = "\n".join(
         f"- id: {m.id}\n  nome: {m.draft.name}\n  atende: {m.draft.intent}\n"
-        f"  exemplos: {'; '.join(m.draft.examples) or '(nenhum)'}{_hint(hints.get(m.id), focus)}"
+        f"  exemplos: {'; '.join(m.draft.examples) or '(nenhum)'}"
         for m in team.members
     )
+    # A dica muda a cada mensagem: vai depois do histórico, não no `system`.
+    found = "\n".join(f"- id: {m.id}{_hint(hints.get(m.id), focus)}" for m in team.members if hints.get(m.id))
+    context = f"O trecho mais próximo da mensagem nas bases de cada assistente:\n{found}" if found else ""
     system = (
         "Você é a recepção do atendimento de uma empresa. Leia a última mensagem do cliente, com o "
         "histórico como contexto, e diga quais assistentes devem responder.\n\n"
@@ -262,9 +277,10 @@ def router_request(
         "Para cada assistente que tem a ver com a mensagem, dê uma confiança de 0 a 1. Uma mensagem pode "
         "ter mais de um assunto. Deixe de fora quem não tem relação.\n"
         "Os exemplos são só uma ajuda: a pergunta do cliente não precisa se parecer com eles. O trecho mais "
-        "próximo mostra o que o assistente sabe; se ele trata do que o cliente perguntou, a confiança deve ser "
-        "alta, mesmo com outras palavras. Se o trecho de mais de um assistente trata do que o cliente "
-        "perguntou, escolha todos eles: a resposta final junta o que cada um sabe.\n"
+        "próximo (vem junto da mensagem, quando há) mostra o que o assistente sabe; se ele trata do que o "
+        "cliente perguntou, a confiança deve ser alta, mesmo com outras palavras. Se o trecho de mais de um "
+        "assistente trata do que o cliente perguntou, escolha todos eles: a resposta final junta o que cada "
+        "um sabe.\n"
         "Marque customerWantsHuman só quando o cliente pedir, com essas ou outras palavras, para falar com "
         'uma pessoa da equipe. Nome de cidade ou de produto não é pedido ("frete para João Pessoa" não é).\n'
         'Em social, diga se a mensagem é só um cumprimento (greeting, ex.: "oi", "bom dia, tudo bem?"), '
@@ -293,7 +309,8 @@ def router_request(
         "required": ["intents", "customerWantsHuman", "social"],
         "additionalProperties": False,
     }
-    return LlmRequest(system, _messages(turn), schema=schema, max_tokens=ROUTER_MAX_TOKENS, effort=Effort.LOW)
+    messages = _messages(turn, context)
+    return LlmRequest(system, messages, schema=schema, max_tokens=ROUTER_MAX_TOKENS, effort=Effort.LOW)
 
 
 def parse_route(team: Team, data: dict[str, Any]) -> Route:
@@ -320,7 +337,7 @@ def specialist_request(
         task = (
             f"A mensagem tem mais de um assunto. Outros assistentes cuidam de: {'; '.join(others)}. Depois, um "
             "passo junta o que cada um levantou numa resposta só para o cliente.\n"
-            "Por isso, você NÃO fala com o cliente agora: em answer, escreva só o que os trechos acima dizem que "
+            "Por isso, você NÃO fala com o cliente agora: em answer, escreva só o que os trechos dizem que "
             "ajuda a responder a mensagem, do ponto de vista do seu assunto, com os detalhes concretos (itens, "
             "valores, regras, com o número da seção quando houver). Pode usar listas. Não cumprimente, não diga "
             "que vai confirmar com a equipe e não fale do que não é do seu assunto.\n"
@@ -331,7 +348,7 @@ def specialist_request(
         )
     else:
         task = (
-            "Use só o que está nas diretrizes, nas instruções e nos trechos acima. Se a resposta não estiver ali, "
+            "Use só o que está nas diretrizes, nas instruções e nos trechos. Se a resposta não estiver ali, "
             "não invente: marque answered como false e diga ao cliente, em uma frase, que vai confirmar com a "
             "equipe.\n"
             "Se a pergunta for ampla ou a resposta mudar conforme o caso (modo, plano, produto, situação), "
@@ -343,14 +360,14 @@ def specialist_request(
         )
     if references:
         found = "\n\n".join(f"[{n}] {r.title} ({r.base_name})\n{r.text}" for n, r in enumerate(references, 1))
-        knowledge = f"Trechos dos documentos da empresa (numerados):\n{found}\n\n"
+        knowledge = f"Trechos dos documentos da empresa (numerados):\n{found}"
     else:
-        knowledge = "Nenhum trecho dos documentos da empresa foi encontrado para esta pergunta.\n\n"
+        knowledge = "Nenhum trecho dos documentos da empresa foi encontrado para esta pergunta."
     system = (
         f"Regras de conduta da empresa (valem sempre):\n{team.router.guidelines}\n\n"
         f"Você é o assistente {draft.name}. Você atende: {draft.intent}\n\n"
         f"Como você deve agir com o cliente:\n{draft.instructions}\n\n"
-        f"{knowledge}"
+        "Os trechos dos documentos desta pergunta vêm junto da mensagem do cliente.\n"
         f"{task}"
         f"{_PRIVACY}"
     )
@@ -365,7 +382,8 @@ def specialist_request(
         "required": ["answer", "answered", "needsHuman", "sources"],
         "additionalProperties": False,
     }
-    return LlmRequest(system, _messages(turn), schema=schema, max_tokens=SPECIALIST_MAX_TOKENS, effort=Effort.MEDIUM)
+    messages = _messages(turn, knowledge)
+    return LlmRequest(system, messages, schema=schema, max_tokens=SPECIALIST_MAX_TOKENS, effort=Effort.MEDIUM)
 
 
 def compose_request(team: Team, turn: Turn, answers: Sequence[Answer]) -> LlmRequest:
@@ -383,10 +401,10 @@ def compose_request(team: Team, turn: Turn, answers: Sequence[Answer]) -> LlmReq
     system = (
         f"Regras de conduta da empresa (valem sempre):\n{team.router.guidelines}\n\n"
         "Você escreve a resposta final do atendimento. A mensagem do cliente tem mais de um assunto, e cada "
-        "assistente levantou o que os documentos dele dizem:\n\n" + "\n\n".join(blocks) + "\n\n"
+        "assistente levantou o que os documentos dele dizem (os levantamentos vêm junto da mensagem).\n\n"
         "Junte tudo numa resposta única e coerente para a última mensagem do cliente, respondendo o que ele "
         "pediu: se pediu uma comparação ou a diferença entre as coisas, compare ponto a ponto; se fez duas "
-        "perguntas, responda as duas. Use só o que está nos levantamentos e trechos acima, sem inventar e sem "
+        "perguntas, responda as duas. Use só o que está nos levantamentos e trechos, sem inventar e sem "
         "repetir a mesma informação. Não fale de assistentes, levantamentos nem trechos: fale com o cliente.\n"
         "Se os levantamentos trazem regras diferentes para a mesma coisa (de regulamentos, planos ou produtos "
         "diferentes), não misture numa regra só: mostre cada uma com o nome de onde ela vem e, se não der "
@@ -402,7 +420,9 @@ def compose_request(team: Team, turn: Turn, answers: Sequence[Answer]) -> LlmReq
         "required": ["answer", "answered"],
         "additionalProperties": False,
     }
-    return LlmRequest(system, _messages(turn), schema=schema, max_tokens=COMPOSE_MAX_TOKENS, effort=Effort.MEDIUM)
+    context = "Levantamentos dos assistentes:\n\n" + "\n\n".join(blocks)
+    messages = _messages(turn, context)
+    return LlmRequest(system, messages, schema=schema, max_tokens=COMPOSE_MAX_TOKENS, effort=Effort.MEDIUM)
 
 
 def review_request(team: Team, turn: Turn, answer: Answer) -> LlmRequest:
@@ -410,17 +430,16 @@ def review_request(team: Team, turn: Turn, answer: Answer) -> LlmRequest:
     conduct = "\n\n".join(f"Como o assistente {m.draft.name} deve agir:\n{m.draft.instructions}" for m in members)
     if answer.passages:
         quotes = "\n\n".join(f"[{n}] {p.title} ({p.base_name})\n{p.text}" for n, p in enumerate(answer.passages, 1))
-        evidence = f"Trechos dos documentos da empresa que a resposta usou:\n{quotes}\n\n"
+        evidence = f"Trechos dos documentos da empresa que a resposta usou:\n{quotes}"
     else:
         evidence = (
-            "A resposta não citou trechos dos documentos: os fatos dela precisam estar nas regras ou nas "
-            "instruções acima.\n\n"
+            "A resposta não citou trechos dos documentos: os fatos dela precisam estar nas regras ou nas instruções."
         )
     system = (
         "Você revisa respostas de um atendimento antes de elas irem para o cliente.\n\n"
         f"Regras de conduta da empresa:\n{team.router.guidelines}\n\n"
         f"{conduct}\n\n"
-        f"{evidence}"
+        "Os trechos que a resposta usou vêm depois da conversa, antes da resposta proposta.\n"
         "Confira se a resposta proposta segue as regras de conduta e o jeito de agir do assistente, e se o "
         "que ela afirma está nos trechos, nas regras ou nas instruções.\n"
         "- verdict ok: a resposta segue tudo. Devolva a resposta igual em answer.\n"
@@ -435,8 +454,10 @@ def review_request(team: Team, turn: Turn, answer: Answer) -> LlmRequest:
         "e **negrito**).\n"
         f"{_PRIVACY}"
     )
+    # Histórico (com a mensagem do cliente), os trechos usados e, por último, o que é novo: a resposta.
     messages = (
         *_messages(turn),
+        LlmMessage("user", f"{CONTEXT_HEADER}\n\n{evidence}"),
         LlmMessage("user", f"Resposta proposta ({answer.name}):\n{answer.text}"),
     )
     schema: dict[str, Any] = {

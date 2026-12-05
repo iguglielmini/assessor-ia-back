@@ -1,0 +1,10 @@
+{
+  "known_failures": {
+    "test_memoria.py::test_referencia_antiga": "HISTORY_SIZE = 20 corta o que foi dito há mais de 20 balões (passo 4)",
+    "test_memoria.py::test_conversa_longa_mantem_pedido_e_promessa": "HISTORY_SIZE = 20 corta pedido e promessa do começo, sem resumo (passos 3 e 4)",
+    "test_memoria.py::test_correcao_no_meio": "não há estado estruturado (passo 3)",
+    "test_memoria.py::test_cliente_que_volta_no_dia_seguinte": "conversa nova começa sem o contexto da anterior (passo 5)",
+    "test_memoria.py::test_transbordo_leva_o_estado_para_a_equipe": "a equipe não recebe estado (passos 3 e 5)",
+    "test_intencoes.py::test_pergunta_so_de_frete_chama_so_entregas": "a base de Vendas tem o documento 'Frete grátis Nordeste' e Entregas não tem base: pelo conteúdo (decisão 0011) a Recepção chama Vendas junto. Resolve nos dados ou na precisão da Recepção, fora da memória"
+  }
+}

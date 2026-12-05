@@ -11,7 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 # Pipeline em estágios: qualidade → build da imagem Docker → testes e cobertura. Cada estágio só
-# começa se o anterior passou; o erro mais barato (lint) aparece primeiro.
+# começa se o anterior passou; o erro mais barato (lint) aparece primeiro. Em paralelo ao Docker e
+# aos testes, depois da qualidade, roda a avaliação da memória da conversa (job `memoria`).
 jobs:
   qualidade:
     name: Qualidade (lint, formatação e tipos)
@@ -70,6 +71,32 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql+asyncpg://assessoria:assessoria@localhost:5432/assessoria_test
         run: uv run pytest --cov --cov-fail-under=90 --cov-report=xml
+
+  memoria:
+    name: Memória da conversa (make eval)
+    # Job próprio, separado dos testes: o PR mostra sozinho quando a memória piora. Roda com o modelo
+    # falso (sem provedor, sem custo, sem banco). Falha só se um caso que passava passou a falhar.
+    needs: qualidade
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - name: Avaliação (memória e intenções)
+        run: |
+          set -o pipefail
+          make eval 2>&1 | tee eval.txt
+      - name: Resumo da avaliação
+        if: always()
+        run: |
+          {
+            echo "## Memória da conversa (make eval)"
+            echo '```'
+            sed -n '/avaliação (make eval)/,$p' eval.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   docker:
     name: Build e subida da imagem Docker

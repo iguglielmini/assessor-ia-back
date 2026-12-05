@@ -12,6 +12,7 @@ from dataclasses import replace
 import pytest
 
 from assessoria.container import Container
+from assessoria.modules.agents.application.playbook import CONTEXT_HEADER
 from assessoria.modules.agents.application.ports import TurnLine
 from assessoria.modules.agents.application.service import SimulatorVersion
 from assessoria.modules.agents.domain.models import HandoffKind, Outcome
@@ -24,7 +25,7 @@ from assessoria.modules.knowledge.application.service import TextDocument
 from assessoria.scripts.seed import AURORA_ROUTER, VENDAS
 from assessoria.shared.domain.errors import Forbidden, InvalidInput
 from assessoria.shared.domain.llm import LlmRequest, LlmResult
-from tests.fakes import AgentsStore, AiStore, FakeProvider, FixedClock, MemoryStore
+from tests.fakes import AgentsStore, AiStore, FakeProvider, FixedClock, MemoryStore, request_context
 
 
 def actor(store: MemoryStore, user_id: str = "u_marina") -> Actor:
@@ -57,7 +58,7 @@ async def test_recepcao_acha_o_assistente_pelo_conteudo_das_bases(
     result = await ask(ready, store, "Tem desconto no Pix?")
     assert result.outcome is Outcome.ANSWERED and result.parts[0].agent_name == "Vendas"
     router = next(r for m, r in llm.calls if "Assistentes disponíveis" in r.system)
-    assert "trecho mais próximo nas bases dele (Tabela de preços e numeração)" in router.system
+    assert "trecho mais próximo nas bases dele (Tabela de preços e numeração)" in request_context(router)
 
 
 async def test_sem_documentos_a_recepcao_so_tem_os_exemplos(container: Container, store: MemoryStore) -> None:
@@ -265,8 +266,8 @@ async def test_varios_assuntos_viram_uma_resposta_so(ready: Container, store: Me
     surveys = _calls_with(llm, "você NÃO fala com o cliente agora")
     assert len(surveys) == 2
     [compose] = _calls_with(llm, "Você escreve a resposta final do atendimento")
-    assert "### Vendas" in compose.system and "### Trocas e devoluções" in compose.system
-    assert "Trechos que ele usou" in compose.system
+    assert "### Vendas" in request_context(compose) and "### Trocas e devoluções" in request_context(compose)
+    assert "Trechos que ele usou" in request_context(compose)
     assert len(_calls_with(llm, "Você revisa respostas")) == 1
 
 
@@ -331,7 +332,7 @@ async def test_busca_nas_bases_usa_a_pergunta_reescrita(
     # A Recepção vê o trecho achado pela consulta, não pelo "e no outro jeito de pagar?".
     assert llm.embedded == ["desconto no pagamento por Pix na tabela de preços"]
     router = next(r for _, r in llm.calls if "Assistentes disponíveis" in r.system)
-    assert "trecho mais próximo nas bases dele (Tabela de preços e numeração)" in router.system
+    assert "trecho mais próximo nas bases dele (Tabela de preços e numeração)" in request_context(router)
 
     # E o assistente busca com a mesma consulta.
     _rewrites_to(llm, "desconto no Pix")
@@ -342,6 +343,37 @@ async def test_busca_nas_bases_usa_a_pergunta_reescrita(
     rewrite = _calls_with(llm, "Você prepara a busca")[0]
     assert "Vendas:" in rewrite.system and rewrite.messages[-1].text == "e no outro jeito de pagar?"
     assert [m.text for m in rewrite.messages[:-1]] == ["Quanto custa o tênis?", "R$ 349,90."]
+
+
+async def test_ordem_do_prompt_historico_antes_dos_trechos(
+    ready: Container, store: MemoryStore, llm: FakeProvider
+) -> None:
+    """Memória da conversa, regra 5: regras e instrução no system; depois histórico, trechos e a mensagem nova."""
+    history = [TurnLine("customer", "Oi, tudo bem?"), TurnLine("assistant", "Tudo! Em que posso ajudar?")]
+    said = [line.text for line in history]
+    await ready.agents.test(actor(store), SimulatorVersion.DRAFT, history, "Tem desconto no Pix?")
+
+    router = next(r for _, r in llm.calls if "Assistentes disponíveis" in r.system)
+    [specialist] = _calls_with(llm, "Você é o assistente Vendas")
+    [review] = _calls_with(llm, "Você revisa respostas")
+    for request in (router, specialist):
+        texts = [m.text for m in request.messages]
+        assert texts[:2] == said and texts[-1] == "Tem desconto no Pix?"
+        assert texts[2].startswith(CONTEXT_HEADER)
+    assert "«" not in router.system and "trecho mais próximo nas bases dele" in router.messages[2].text
+    assert "[1] " not in specialist.system and "[1] Tabela de preços" in specialist.messages[2].text
+    # Na revisão, o novo é a resposta proposta: os trechos vêm antes dela, depois da conversa.
+    texts = [m.text for m in review.messages]
+    assert texts[:3] == [*said, "Tem desconto no Pix?"]
+    assert texts[3].startswith(CONTEXT_HEADER) and texts[4].startswith("Resposta proposta")
+    assert "[1] " not in review.system
+
+    # Outra pergunta para o mesmo assistente: o começo do pedido (system) não muda, só o contexto.
+    llm.calls.clear()
+    await ready.agents.test(actor(store), SimulatorVersion.DRAFT, history, "Quanto custa o tênis?")
+    [again] = _calls_with(llm, "Você é o assistente Vendas")
+    assert again.system == specialist.system
+    assert again.messages[:2] == specialist.messages[:2]
 
 
 async def test_reescrita_que_falha_busca_com_o_texto_do_cliente(
@@ -370,15 +402,15 @@ async def test_revisao_confere_a_resposta_contra_os_trechos(
     assert result.outcome is Outcome.ANSWERED
     [review] = _calls_with(llm, "Você revisa respostas")
     # A revisão vê os trechos que o assistente usou: sem eles, não tem como conferir os fatos.
-    assert "Trechos dos documentos da empresa que a resposta usou" in review.system
-    assert "[1] Tabela de preços e numeração" in review.system
+    assert "Trechos dos documentos da empresa que a resposta usou" in request_context(review)
+    assert "[1] Tabela de preços e numeração" in request_context(review)
     assert "Pergunta ampla ou ambígua não é motivo para handoff" in review.system
 
     # Resposta só das instruções (sem trecho): a revisão sabe que não há documento citado.
     llm.calls.clear()
     await ask(ready, store, "Quanto custa o tênis?")
     [review] = _calls_with(llm, "Você revisa respostas")
-    assert "A resposta não citou trechos dos documentos" in review.system
+    assert "A resposta não citou trechos dos documentos" in request_context(review)
 
 
 async def test_junta_revisada_com_os_trechos_de_todos_e_sem_misturar_regras(
@@ -388,7 +420,7 @@ async def test_junta_revisada_com_os_trechos_de_todos_e_sem_misturar_regras(
     [compose] = _calls_with(llm, "Você escreve a resposta final do atendimento")
     assert "não misture numa regra só" in compose.system
     [review] = _calls_with(llm, "Você revisa respostas")
-    assert review.system.count("\n[") >= 2  # trechos dos dois assistentes
+    assert request_context(review).count("\n[") >= 2  # trechos dos dois assistentes
     router = next(r for _, r in llm.calls if "Assistentes disponíveis" in r.system)
     assert "escolha todos eles" in router.system
     survey = _calls_with(llm, "você NÃO fala com o cliente agora")[0]

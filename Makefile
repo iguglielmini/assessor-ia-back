@@ -1,4 +1,4 @@
-.PHONY: install dev db migrate seed seed-vazio tunnel tunnel-url observability observability-down test test-unit test-all lint format typecheck check
+.PHONY: install dev db migrate seed seed-vazio tunnel tunnel-url observability observability-down test test-unit test-all eval lint format typecheck check
 
 install:        ## Instala as dependências (inclusive as de desenvolvimento)
 	uv sync
@@ -38,6 +38,9 @@ test-unit:      ## Só os testes unitários, com mínimo de 90% (o portão do PR
 
 test-all:       ## Inclui a integração com Postgres (precisa de TEST_DATABASE_URL)
 	TEST_DATABASE_URL=$${TEST_DATABASE_URL:-postgresql+asyncpg://assessoria:assessoria@localhost:5432/assessoria_test} uv run pytest --cov
+
+eval:           ## Avaliação de memória da conversa e intenções (falha se algum caso que passava piorar)
+	uv run pytest tests/evals -rN
 
 lint:
 	uv run ruff check .

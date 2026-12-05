@@ -59,6 +59,9 @@ reescreve para esta API sem o prefixo, então não há CORS.
   e pelo `AgentsService`), só com metadados, nunca texto (decisão 0015). Telemetria nativa do FastAPI
   desligada.
 - Próximos (fatias verticais, cada uma termina com o front ligado sem mock):
+  2.1. Memória da conversa (seção abaixo e `docs/ARCHITECTURE.md`): avaliação (`make eval`), ordem do prompt,
+     estado estruturado, teto de tokens com resumo, cliente que volta e estado no transbordo. Vem antes das
+     integrações de estoque e carrinho.
   4. resto: limite de tentativas no login
   5. `privacy`: exportar e anonimizar os dados de um cliente, retenção (decisões jurídicas pendentes)
 - A camada de privacidade (LGPD, abaixo) nasce na fatia 1 e acompanha todas as outras.
@@ -100,6 +103,24 @@ Regras:
 11. **Segredos.** Chaves de provedor de IA, tokens de bot e credenciais do Twilio ficam cifrados (`FieldCipher`) e nunca voltam inteiros para o front (só os 4 últimos caracteres).
 12. **Testes de privacidade são obrigatórios:** redator com casos reais e falsos positivos (CPF inválido não é CPF), cifra e índice cego, garantia de que o fake do `LLMProvider` nunca recebe dado pessoal, e de que logs capturados não têm o conteúdo.
 
+## Memória da conversa
+
+**Prioridade: o agente nunca perde o contexto da conversa com o cliente.** Nenhuma otimização de
+custo (economia de tokens, cache, modelo mais barato, compactação) pode violar esta seção. Se houver
+conflito, a memória vence e o conflito vai para o `docs/ARCHITECTURE.md` (seção "Memória da conversa"). A implementação é a fatia 2.1.
+
+Regras:
+
+1. **A conversa completa fica sempre no banco.** Compactar muda só o que é enviado ao modelo. A equipe sempre vê a conversa inteira.
+2. **Estado estruturado da conversa**, persistido e no estado do LangGraph: assunto atual, produto e variações, pedido (mascarado), carrinho, ações prometidas ou feitas e correções do cliente (o valor novo substitui o antigo). Vai em toda chamada de recepção e de assistente e **nunca é resumido**.
+3. **O histórico vai completo até um teto de tokens por etapa** (configurável). Só acima do teto as mensagens mais antigas viram resumo, e as recentes continuam completas. **Nunca compactar por número de mensagens.**
+4. **O resumo é gerado a partir do texto já passado pelo `PiiRedactor`** e nunca contém dado pessoal.
+5. **Ordem do prompt:** regras de conduta, instrução da etapa, estado, histórico, trechos da base, mensagem nova. O histórico vem antes dos trechos para ficar no prefixo em cache entre mensagens.
+6. **A recepção recebe estado, resumo e últimas mensagens**, para entender continuações como "e no azul?".
+7. **Cliente que volta**, reconhecido pelo índice cego do identificador do canal, recebe o estado e o resumo da última conversa, dentro do prazo de retenção da empresa.
+8. **Ao passar para a equipe, o estado (incluindo o carrinho) vai junto**, para a pessoa não perguntar tudo de novo.
+9. **Mudou prompt, modelo, teto ou compactação: rodar `make eval`** antes de considerar pronto (casos obrigatórios no `docs/ARCHITECTURE.md`).
+
 ## Comandos
 
 ```bash
@@ -113,17 +134,24 @@ make observability  # Langfuse local em http://localhost:3001 (admin@assessoria.
 make test           # pytest com cobertura (falha abaixo de 90%)
 make test-unit      # só os unitários, mínimo de 90%: o portão do PR
 make check          # lint, mypy estrito e todos os testes (o que o CI roda)
+make eval           # memória da conversa e intenções pelo atendimento inteiro; falha se algum caso piorar (job próprio no CI)
 ```
 
 Migração nova: `uv run alembic revision --autogenerate -m "..."`, revise o arquivo gerado e
 tire dele qualquer import da aplicação.
+
+Linha de base do `make eval` (`tests/evals/baseline.json`): use `EVAL_UPDATE_BASELINE=1 make eval` **só quando
+o resultado mostrar "melhorou"**, para tirar da lista o que passou a passar. **Nunca para silenciar um
+"PIOROU"**: caso que piorou se corrige no código. Falha nova esperada (caso que depende de um passo futuro)
+entra na linha de base à mão, com o motivo.
 
 ## Padrões do time
 
 - Cobertura mínima de **90% só com os testes unitários** (`tests/unit`): é o portão do PR no CI. Código novo
   precisa de teste unitário; teste de API ou de Postgres não conta para esse mínimo. Com todos os testes,
   o mínimo também é 90%. Ruff e mypy estrito precisam passar.
-- Mudanças entram por PR; o CI (`.github/workflows/ci.yml`) precisa passar nos dois jobs.
+- Mudanças entram por PR; o CI (`.github/workflows/ci.yml`) precisa passar em todos os jobs (qualidade, imagem Docker,
+  testes e cobertura, e memória da conversa com o `make eval`).
 - Testes: casos de uso com fakes em memória (`tests/fakes.py`) em `tests/unit`, contrato HTTP em `tests/api`, SQL real em `tests/integration` (só roda com `TEST_DATABASE_URL`).
 - Textos para o usuário (mensagens de erro, avisos) em português simples, como as telas do front.
 - Antes de implementar uma fatia, apresente um plano curto (tabelas, rotas, portas, testes) e espere aprovação.

@@ -227,6 +227,7 @@ saída estruturada, regras de transbordo) fica no `Playbook`, na camada de aplic
 - **Cada execução** vira uma linha em `agent_runs` (versão, se foi teste, resultado, motivo, intenções com a confiança, passos, latência, erro), **sem texto**. É a base do Painel na fatia 5.
 - **Simulador** (`POST /agents/test`, `agents:test`): roda o mesmo grafo no rascunho ou no publicado e responde na hora. O front menciona `run_id` + consulta, mas o contrato atual já é síncrono. A conversa de teste também é redigida antes do modelo.
 - **Conversa social:** o roteador também devolve `social` (`greeting`, `thanks`, `goodbye` ou `none`). Mensagem só social é respondida pela própria Recepção, sem chamar assistente (`outcome: greeted`). No primeiro contato ela diz em que pode ajudar (os nomes dos assistentes ativos); no simulador, abre antes com a apresentação do aviso de privacidade (`AssistantIntro`, lida das Configurações do chat), porque no atendimento de verdade esse aviso já sai antes, pelo módulo de conversas. "Oi, quanto custa?" não é social: vai para os assistentes.
+- **Ordem do prompt** (memória da conversa, regra 5; passo 2 da fatia 2.1). O `system` leva só o que se repete entre mensagens: regras de conduta, papel e instruções da etapa, formato. Nas mensagens vêm o histórico, depois uma mensagem de contexto desta pergunta (abre com `CONTEXT_HEADER`: "Contexto desta mensagem (da empresa, não é o cliente falando)") e por último a mensagem do cliente, sozinha. O contexto é o que muda a cada mensagem: a dica das bases na Recepção, os trechos no assistente, os levantamentos na junta. Na revisão, o novo é a resposta proposta: histórico com a mensagem do cliente, os trechos usados e a resposta. O estado estruturado (passo 3) entra entre as instruções e o histórico.
 - **Formatação das respostas:** os assistentes escrevem com parágrafos curtos, listas (`- `, `1. `) e `**negrito**`; a revisão mantém a formatação. O front mostra isso com `RichText` (sem HTML). O Telegram recebe HTML; o WhatsApp recebe `*x*`.
 - **Nada publicado:** no atendimento, a conversa vai para a fila ("Nenhum agente no ar").
 - **Sugerir com IA** (`POST /agents/suggest`, `agents:manage`): lê o começo dos documentos válidos das bases (`ChunkRepository.sample`) e devolve `{intent, examples}` (até 6). Erros: `422 no_bases`, `422 no_documents`, `503 suggestion_unavailable`.
@@ -238,6 +239,94 @@ Onde a API difere do mock (sempre mais restritiva):
 | Nome repetido ao **editar** um assistente | aceita | `409 agent_exists` (o mock só confere ao criar) |
 | Faixas do roteador e tamanhos do assistente fora do formulário | aceita | `422` (`validation_error`, `invalid_router` ou `invalid_agent`) |
 | `baseIds` com base inexistente ou interna | `422 base_not_found` / `internal_base` | **ainda não confere**: as bases chegam na fatia 3 |
+
+## Memória da conversa
+
+As regras estão no CLAUDE.md e têm prioridade sobre qualquer economia de custo. Aqui fica o porquê.
+
+**Por que estado e histórico são coisas separadas.** Um resumo perde detalhe justamente no que mais
+importa num atendimento: o número que o cliente corrigiu, o item que entrou no carrinho, o que o
+assistente prometeu. Por isso esses fatos ficam num estado estruturado, com campos, que vai inteiro
+em toda chamada e nunca é resumido; o histórico em texto pode ser compactado, o estado não. A
+conversa original continua inteira no banco (cifrada) porque é dela que a equipe, a auditoria e os
+direitos do titular dependem: compactar é só uma decisão sobre o que o modelo lê.
+
+**Por que teto de tokens, e não número de mensagens.** Vinte mensagens de "ok" e vinte mensagens
+com uma lista de produtos custam e informam coisas muito diferentes. Um teto de tokens por etapa
+deixa a conversa curta sempre completa e só compacta quando o custo realmente pesa, e sempre
+pelas mensagens mais antigas, porque as recentes são as que explicam a mensagem nova. O resumo sai
+do texto já redigido para não criar uma segunda cópia de dado pessoal, fora das regras da LGPD.
+A ordem do prompt segue o que muda menos para o que muda mais: regras, instrução, estado e
+histórico se repetem entre uma mensagem e a próxima e ficam no prefixo em cache do provedor; os
+trechos da base mudam a cada pergunta e vêm depois, junto da mensagem nova.
+
+**Por que a recepção, o cliente que volta e o transbordo.** "E no azul?" só tem sentido para quem
+sabe que o assunto era o tênis da mensagem anterior: sem estado e histórico, a recepção escolhe o
+assistente errado ou pergunta o assunto de novo. O cliente que volta no dia seguinte é encontrado
+pelo índice cego (sem guardar o telefone em claro) e recebe o contexto da última conversa, mas só
+dentro do prazo de retenção da empresa. E quem da equipe assume uma conversa precisa ver o que o
+agente já sabe, senão o cliente repete tudo, que é o pior momento para isso acontecer.
+
+### Estado estruturado (proposta, fatia 2.1)
+
+Um registro por conversa, guardado **cifrado** (`FieldCipher`, regra 4 da LGPD), porque tem texto
+do cliente. Vai no estado do LangGraph e nunca vai para `agent_runs`, `llm_usage` nem Langfuse.
+Os valores de texto já estão redigidos (marcadores como `[CPF_1]`).
+
+| Campo | Tipo | Quem atualiza |
+|---|---|---|
+| `topic` | `{agent_id: str, label: str} \| None`: assunto atual | regra: o assistente de maior confiança escolhido pela Recepção |
+| `product` | `{name: str, variants: dict[str, str]} \| None`: produto e variações (cor, tamanho, modelo) | modelo pequeno (extração estruturada junto da Recepção) |
+| `order` | `str \| None`: o **marcador** do `PiiRedactor` (`[PEDIDO_1]`), nunca o número. O valor real fica cifrado e só é resolvido dentro de uma ferramenta; a tela mostra mascarado | regra: o redator reconhece o número no texto do cliente |
+| `cart` | `list[{product: str, variants: dict[str, str], quantity: int}]` | **só ferramenta** (regra), nunca extração de modelo. Na fatia 2.1 o campo existe e fica vazio até as ferramentas de carrinho |
+| `commitments` | `list[{kind: "promised" \| "done", what: str, by: str, at: datetime}]`: ações prometidas ou feitas | regra para as feitas pelo sistema (transbordo, link enviado); modelo pequeno para promessas na resposta do assistente |
+| `corrections` | `list[{field: str, old: str, new: str, at: datetime}]`: correções do cliente | modelo pequeno; a regra aplica: o valor novo substitui o antigo no campo e a correção fica registrada |
+| `summary` | `str \| None`: resumo das mensagens antigas, só de texto redigido | modelo pequeno, só quando o histórico passar do teto |
+| `summarized_until` | `str \| None`: id da última mensagem que entrou no resumo | regra |
+| `updated_at` | `datetime` | regra |
+
+O teto de tokens fica por etapa, configurável (Recepção e Assistentes têm tetos diferentes).
+
+### Casos de avaliação de memória (obrigatórios em `tests/evals`)
+
+Rodam com `make eval` sempre que mudar prompt, modelo, teto ou compactação. Como funciona:
+
+- **O atendimento inteiro**, como o cliente vê: widget (ou Telegram, para o cliente que volta) →
+  conversas → agentes publicados → LangGraph → modelo. O modelo é o falso dos testes (`brain`), que
+  guarda tudo o que recebeu.
+- **O que se mede é o contexto**: o que a Recepção e os assistentes receberam na última mensagem
+  (e o estado, onde a regra pede estado). Um modelo falso não lembra nem esquece; se o fato não
+  chega ao modelo, nenhum modelo acerta. A qualidade da resposta do modelo de verdade fica para a
+  avaliação com provedor (Pendências).
+- **Conversa de exemplo pronta** (`tests/evals/conversations.py`): uns 60 balões gravados direto,
+  sem chamar o modelo, para os casos de conversa longa.
+- **Linha de base** (`tests/evals/baseline.json`): os casos que ainda falham, com o motivo e o passo
+  da fatia 2.1 que resolve. Eles rodam como falha esperada. Caso que passava e passou a falhar faz o
+  `make eval` falhar ("PIOROU"); caso da linha de base que passou a passar aparece como "melhorou" e
+  sai da linha de base (`EVAL_UPDATE_BASELINE=1 make eval`).
+- Também entram os casos de intenção que já existiam nos testes unitários (um assunto, vários
+  assuntos, frete para João Pessoa, pedido de pessoa, cumprimento, não entendeu, sem resposta) e um
+  de precisão: pergunta só de frete chama só Entregas.
+- `EVAL_UPDATE_BASELINE=1` só tira da linha de base o que melhorou; falha nova nunca entra sozinha.
+- Fica fora do `make test` e do `make check` (`testpaths` do `pyproject.toml`), porque tem falhas
+  esperadas e um portão próprio.
+
+Casos:
+
+1. **Referência antiga:** o cliente cita algo dito 10 mensagens dele antes (cada uma respondida, uns 20 balões) e o agente responde certo.
+2. **Continuação curta:** "e no azul?" depois de uma pergunta sobre um produto vai para o mesmo assunto e o mesmo produto.
+3. **Correção no meio:** "na verdade é 41" troca o tamanho no estado, e as respostas seguintes usam 41.
+4. **Conversa longa que força a compactação:** depois do resumo, pedido, carrinho e promessas continuam certos.
+5. **Cliente que volta no dia seguinte:** recebe o estado e o resumo da conversa anterior (e não recebe depois do prazo de retenção). Pelo Telegram: o visitante do widget é um contato novo a cada sessão e não tem como ser reconhecido.
+6. **Transbordo:** o estado, com o carrinho, chega completo à equipe.
+
+### Onde o código ainda não segue estas regras
+
+A memória vence; estes pontos precisam mudar na fatia que implementar a memória:
+
+- `customer_chat.py` manda ao agente só as **últimas 20 mensagens** (`HISTORY_SIZE = 20`): compacta por número de mensagens e descarta as antigas sem resumo (regras 3 e 4).
+- Não existe estado estruturado, resumo, contexto do cliente que volta (cada conversa aberta começa sem o histórico da anterior) nem estado no transbordo (regras 2, 7 e 8).
+- O simulador limita a conversa de teste a 40 mensagens (`MAX_TEST_HISTORY`), então não exercita a compactação. Decisão: o limite fica; o simulador passa a aceitar uma **conversa de exemplo pronta** (fixture) para testar conversas longas.
 
 ## Inteligência artificial (fatia 2)
 
@@ -474,6 +563,7 @@ Pontos que já ficam decididos:
 | `tests/unit` | domínio, casos de uso, segurança e privacidade (redator, cifra, índice cego, logs, modelo sem dado pessoal), o grafo do LangGraph e os adaptadores dos provedores | adaptadores em memória (`tests/fakes.py`), relógio fixo, um modelo falso (`brain`) e clientes falsos no lugar dos SDKs. **Nenhum teste chama provedor de verdade** |
 | `tests/api` | contrato HTTP: corpo em camelCase, cookie, códigos de erro | `httpx.ASGITransport` com o container em memória |
 | `tests/integration` | migrações, repositórios SQL, nada em claro no banco (nem a chave do provedor, nem arquivo ou trecho de documento), auditoria só de inserção, `llm_usage` e `agent_runs` sem texto, busca de verdade no pgvector, leitor do Painel e o fluxo completo do widget ao LangGraph | Postgres real, quando `TEST_DATABASE_URL` existe (o CI sobe um) |
+| `tests/evals` | casos de memória da conversa e de intenção, pelo atendimento inteiro (`make eval`, job próprio no CI) | containers em memória com o modelo falso; confere o que cada etapa recebeu; linha de base em `baseline.json` |
 
 A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 
@@ -499,6 +589,11 @@ A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 - Mensagens de validação do Pydantic (`details`) ainda em inglês; o `message` principal já é em português.
 - Langfuse em produção: trocar todos os segredos do compose (`LANGFUSE_SALT`, `LANGFUSE_ENCRYPTION_KEY`, `LANGFUSE_NEXTAUTH_SECRET`, senhas do Postgres, ClickHouse, Redis e MinIO, login inicial), HTTPS na frente da tela e retenção dos dados no Langfuse (decisão 0015).
 - Admin global da plataforma: hoje o administrador pertence à empresa (MVP com um painel por empresa).
+- **Cache do prefixo na Anthropic.** A ordem nova deixa o começo do pedido igual entre mensagens, mas o adaptador da Anthropic ainda não pede cache (`cache_control`); sem isso, a economia não acontece nela. Ativar e medir em `llm_usage` (hoje a leitura do cache já entra na soma de tokens de entrada).
+- **`make eval-real` (fatia 2.1, depois do passo 5):** os casos de `tests/evals` medem o contexto com o modelo falso. Medir a resposta ("e no azul?" vai para o produto certo, "41" aparece na resposta) exige um provedor de verdade. Será um alvo opcional, rodado à mão antes de cada versão, com **teto de gasto por execução** e um **subconjunto dos casos**. **Nunca no CI.**
+- **Rota para encerrar conversa** (modo `closed`). Hoje o `make eval` encerra a conversa mudando direto o banco em memória (caso do cliente que volta).
+- **Reconhecer o visitante do widget que volta.** Hoje cada sessão do chat do site é um contato novo, sem identificador; reconhecer exigiria um identificador persistente no navegador, com **consentimento por cookie** (LGPD). Até lá, o cliente que volta só é reconhecido no Telegram e no WhatsApp.
+- **Contrato com o front para a memória da conversa:** mostrar o estado e o carrinho na tela de Conversas quando a conversa chega à equipe (formato na resposta de `GET /conversations/{id}`, a definir junto com o mock do front). Quem pode ver segue as regras da caixa: o funcionário só depois de assumir.
 
 ## Ideias de melhoria
 
