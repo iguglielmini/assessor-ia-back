@@ -76,4 +76,34 @@ anteriores. Em desenvolvimento, recrie o banco e rode `make migrate` e `make see
 | `make test-all` | inclui a integração com Postgres (`TEST_DATABASE_URL`, banco descartável) |
 | `make lint` / `make format` | Ruff |
 | `make typecheck` | mypy em modo estrito |
-| `make check` | tudo que o CI roda |
+| `make eval` | memória da conversa e intenções pelo atendimento inteiro; falha se algum caso piorar |
+| `make audit` | vulnerabilidades conhecidas nas dependências do `uv.lock` (pip-audit, o mesmo do CI) |
+| `make check` | lint, tipos e todos os testes (o que o CI roda antes da imagem) |
+
+## CI e segurança da pipeline
+
+O CI (`.github/workflows/ci.yml`) roda em todo PR, em todo push na `main` e toda segunda às 9h17 UTC
+(6h17 em Fortaleza), do erro mais barato para o mais caro:
+
+```text
+qualidade ─┬─> docker (build → scan com Trivy → /health) ──> testes
+           └─> memoria (make eval)
+dependencias (pip-audit), em paralelo
+```
+
+| Camada | O que faz |
+|---|---|
+| **Dependabot** (`.github/dependabot.yml`) | toda semana, PRs para pacotes Python, actions e imagens base do `Dockerfile` |
+| **pip-audit** (job `dependencias`, `make audit`) | falha se uma dependência travada no `uv.lock` tem vulnerabilidade com correção |
+| **Trivy** (job `docker`) | falha se a imagem tem vulnerabilidade CRITICAL ou HIGH com correção; o relatório vai para a aba Security |
+
+Regras para quem mexe no CI:
+
+- Toda action entra fixada pelo **SHA completo do commit**, com a versão em comentário
+  (`uses: dono/action@<sha> # vX.Y.Z`). Tag pode ser reapontada; SHA, não.
+- Vulnerabilidade se corrige atualizando. Exceção só no `.pip-audit-ignore` ou no `.trivyignore`, **com
+  motivo e data de revisão** (a exceção vence na data e o job volta a falhar).
+
+O que fazer quando um desses jobs falha está em
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#segurança-na-pipeline), e o porquê em
+[`docs/decisoes/0019`](docs/decisoes/0019-seguranca-da-pipeline.md).
