@@ -22,6 +22,7 @@ from assessoria.shared.domain.ids import new_id
 from assessoria.shared.domain.permissions import Permission
 from assessoria.shared.domain.ports import Clock
 from assessoria.shared.domain.privacy import PiiRedactor
+from assessoria.shared.domain.telemetry import NoTelemetry, RunOutcome, RunStart, Telemetry
 
 from ..domain.models import (
     DEFAULT_ROUTER,
@@ -106,7 +107,9 @@ class AgentsService:
         clock: Clock,
         directory: KnowledgeDirectory | None = None,
         intro: AssistantIntro | None = None,
+        telemetry: Telemetry | None = None,
     ) -> None:
+        self._telemetry: Telemetry = telemetry or NoTelemetry()
         self._directory = directory
         self._intro = intro
         self._uow = uow
@@ -252,9 +255,25 @@ class AgentsService:
             turn = Turn(lines, redaction.texts[-1])
             restore = redaction.restore
         run_id = new_id("r")
+        span = self._telemetry.start_run(RunStart(run_id, company_id, conversation_id, team.version, is_test))
         started = time.perf_counter()
-        result = await self._orchestrator.run(team, turn, RunContext(company_id, run_id, conversation_id))
+        try:
+            result = await self._orchestrator.run(team, turn, RunContext(company_id, run_id, conversation_id))
+        except Exception:
+            # Fecha a linha do tempo mesmo assim; o erro segue para quem chamou.
+            span.end(RunOutcome("error", None, (), 0, round((time.perf_counter() - started) * 1000), "unexpected"))
+            raise
         latency = round((time.perf_counter() - started) * 1000)
+        span.end(
+            RunOutcome(
+                outcome=result.outcome.value,
+                handoff=result.handoff.value if result.handoff else None,
+                intents=tuple((i.agent_id, i.confidence) for i in result.intents if i.selected),
+                steps=result.steps,
+                latency_ms=latency,
+                error=result.error,
+            )
+        )
         if restore is not None:
             parts = tuple(replace(p, text=restore(p.text)) for p in result.parts)
             result = replace(result, parts=parts)

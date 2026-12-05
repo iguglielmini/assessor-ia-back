@@ -55,6 +55,9 @@ reescreve para esta API sem o prefixo, então não há CORS.
 - Pronto: avisos de transbordo (`GET /conversations/attention`: fila, aguardando resposta, transferida
   para você, sem texto), com número no menu, aviso na tela e notificação do navegador no front. Sem
   migração (decisão 0014).
+- Pronto: observabilidade no Langfuse hospedado por nós (porta `Telemetry`, chamada pelo `ModelGateway`
+  e pelo `AgentsService`), só com metadados, nunca texto (decisão 0015). Telemetria nativa do FastAPI
+  desligada.
 - Próximos (fatias verticais, cada uma termina com o front ligado sem mock):
   4. resto: limite de tentativas no login
   5. `privacy`: exportar e anonimizar os dados de um cliente, retenção (decisões jurídicas pendentes)
@@ -80,6 +83,7 @@ Portas:
 | `FieldCipher` | cifra e decifra campos sensíveis em repouso | AES-256-GCM com chave da variável de ambiente; troca por KMS depois sem mexer no domínio |
 | `BlindIndex` | permite buscar por telefone ou e-mail sem guardar em claro | HMAC-SHA256 com chave própria, separada da chave de cifra |
 | `AuditLog` | registra quem acessou ou exportou dado pessoal | tabela só de inserção (`audit_events`) |
+| `Telemetry` | linha do tempo e custo de cada atendimento no Langfuse, **só metadados** | Langfuse hospedado por nós; `NoTelemetry` sem as variáveis `LANGFUSE_*` |
 
 Regras:
 
@@ -105,6 +109,7 @@ make migrate        # alembic upgrade head
 make seed           # Aurora e pessoas de demonstração
 make dev            # API em http://localhost:8000 (docs em /docs)
 make tunnel         # túnel público (cloudflared) para o webhook do WhatsApp; make tunnel-url mostra a URL
+make observability  # Langfuse local em http://localhost:3001 (admin@assessoria.local / assessoria-dev)
 make test           # pytest com cobertura (falha abaixo de 90%)
 make test-unit      # só os unitários, mínimo de 90%: o portão do PR
 make check          # lint, mypy estrito e todos os testes (o que o CI roda)

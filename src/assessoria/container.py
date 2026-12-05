@@ -7,8 +7,9 @@ privacidade do ambiente; os testes montam o mesmo container com adaptadores em m
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -67,6 +68,7 @@ from .modules.reports.application.ports import ReportsReader
 from .modules.reports.application.service import ReportsService
 from .shared.domain.ports import Clock, SystemClock
 from .shared.domain.privacy import AuditLog, PiiRedactor
+from .shared.domain.telemetry import NoTelemetry, Telemetry
 from .shared.infrastructure.db import make_engine, make_session_factory
 from .shared.infrastructure.http.rate_limit import SlidingWindowLimiter
 from .shared.infrastructure.privacy.audit import SqlAuditLog
@@ -97,6 +99,7 @@ class Container:
     whatsapp_inbound: WhatsappInbound
     redactor: PiiRedactor
     widget_limiter: SlidingWindowLimiter
+    telemetry: Telemetry = field(default_factory=NoTelemetry)
     engine: AsyncEngine | None = None
 
     async def start(self) -> None:
@@ -114,6 +117,8 @@ class Container:
     async def close(self) -> None:
         await self.telegram_polling.close()
         await self.knowledge_queue.close()
+        # O SDK do Langfuse esvazia o lote de forma síncrona (rede): fora do loop de eventos.
+        await asyncio.to_thread(self.telemetry.shutdown)
         if self.engine is not None:
             await self.engine.dispose()
 
@@ -139,6 +144,7 @@ def build_container(
     channels_uow: ChannelsUnitOfWorkFactory | None = None,
     telegram_api: TelegramApi | None = None,
     twilio_api: TwilioApi | None = None,
+    telemetry: Telemetry | None = None,
 ) -> Container:
     engine = None
     if (
@@ -195,7 +201,8 @@ def build_container(
         ProviderId.GEMINI: GeminiProvider(),
     }
     rates = DailyRate(ai_uow, rate_source or BcbPtaxRates(), clock, settings.usd_brl_rate)
-    models = ModelGateway(ai_uow, providers, clock, rates, settings.llm_timeout_seconds)
+    telemetry = telemetry or _telemetry(settings)
+    models = ModelGateway(ai_uow, providers, clock, rates, settings.llm_timeout_seconds, telemetry)
     processor = DocumentProcessor(knowledge_uow, document_reader or FileReader(), models, redactor, clock)
     knowledge_queue = InProcessQueue(processor.process)
     knowledge = KnowledgeService(knowledge_uow, knowledge_queue, clock)
@@ -209,6 +216,7 @@ def build_container(
         clock,
         BaseDirectory(knowledge_uow),
         ChatIntro(conversations_uow),
+        telemetry,
     )
     telegram_api = telegram_api or HttpTelegramApi()
     twilio_api = twilio_api or HttpTwilioApi()
@@ -247,5 +255,20 @@ def build_container(
         whatsapp_inbound=WhatsappInbound(channels_uow, whatsapp_sender, channels_inbox, clock),
         redactor=redactor,
         widget_limiter=SlidingWindowLimiter(settings.widget_rate_limit_per_minute, timedelta(minutes=1), clock),
+        telemetry=telemetry,
         engine=engine,
+    )
+
+
+def _telemetry(settings: Settings) -> Telemetry:
+    """Langfuse quando as três variáveis estão no .env; senão, nada é enviado."""
+    if not settings.langfuse_enabled or settings.langfuse_secret_key is None:
+        return NoTelemetry()
+    from .shared.infrastructure.observability.langfuse import LangfuseTelemetry
+
+    return LangfuseTelemetry.connect(
+        host=str(settings.langfuse_host),
+        public_key=str(settings.langfuse_public_key),
+        secret_key=settings.langfuse_secret_key.get_secret_value(),
+        environment=settings.environment,
     )

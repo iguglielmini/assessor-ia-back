@@ -17,6 +17,7 @@ dependencies = [
     "fastapi>=0.165",
     "google-genai>=1.40",
     "httpx>=0.29.0",
+    "langfuse>=5.3,<6",
     "langgraph>=1.0",
     "openai>=2.0",
     "pgvector>=0.5.1",
@@ -50,6 +51,10 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-q"
+filterwarnings = [
+    # O FastAPI importa um módulo antigo do OpenTelemetry (que veio com o Langfuse); não é código nosso.
+    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",
+]
 
 [tool.coverage.run]
 source = ["assessoria"]

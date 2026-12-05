@@ -270,6 +270,40 @@ Onde a API difere do mock:
 | `stage` do corpo diferente do endereço | usa o do endereço | `422 stage_mismatch` |
 | Uso e custo | números gerados | agregados reais de `llm_usage` |
 
+### Observabilidade no Langfuse (decisão 0015)
+
+O `llm_usage` e o `agent_runs` continuam sendo a fonte da tela de IA e do Painel. O Langfuse é uma
+ferramenta **interna nossa**, de operação: a linha do tempo de cada atendimento, com tempo e custo de
+cada passo, e painéis por modelo, etapa e empresa.
+
+- Porta `Telemetry` em `shared/domain/telemetry.py` (`CallSpan` e `RunSpan`), usada por dois módulos:
+  o `ModelGateway` abre uma chamada por tentativa e fecha com os mesmos números do `llm_usage`; o
+  `AgentsService` abre um atendimento por execução e fecha com o resultado do `agent_runs`.
+- Adaptadores: `LangfuseTelemetry` (`shared/infrastructure/observability/langfuse.py`) e `NoTelemetry`,
+  usada sem as variáveis `LANGFUSE_HOST`, `LANGFUSE_PUBLIC_KEY` e `LANGFUSE_SECRET_KEY`. O `container.py` escolhe.
+
+| Langfuse | AssessorIA |
+|---|---|
+| trace | um atendimento (`run_id`, "atendimento" ou "simulador"); chamada sem atendimento (ler documento, vetores, sugestão) vira um trace próprio, com o nome da etapa |
+| observação | `agent` para o atendimento; `generation` (ou `embedding`) para cada tentativa, filha do atendimento: `recepcao`, `assistentes`, `vetores`, `leitura-de-documento` |
+| session | `conversation_id` |
+| user | `company_id` (a empresa, nunca o cliente final) |
+| custo | `cost_details.total` em dólar, do nosso catálogo; reais e cotação nos metadados |
+| nível | `ERROR` com código de erro; `WARNING` no atendimento que terminou em transbordo |
+
+- **Sem texto, em três barreiras:** a porta não tem campo para texto; o adaptador nunca preenche
+  `input`/`output` e só monta metadados de `ALLOWED_METADATA`; a função de mascaramento do SDK descarta
+  o que não for metadado conhecido com valor curto.
+- **Só os nossos spans:** o Langfuse recebe um `TracerProvider` próprio (não vira o provedor global do
+  OpenTelemetry) e exporta só spans do Langfuse. A telemetria nativa do FastAPI, que pode gravar o
+  corpo das requisições, fica **desligada** em `main.py`.
+- Falha no Langfuse nunca derruba o atendimento: vira um aviso no log, só com o tipo do erro. Ao
+  desligar, a API envia o último lote (`Container.close`).
+- Local: `make observability` sobe o Langfuse v4 (web, worker, Postgres, ClickHouse, Redis, MinIO)
+  no perfil `observability` do compose; tela em `http://localhost:3001`. A organização, o projeto, as
+  chaves e o login (`admin@assessoria.local` / `assessoria-dev`) são criados na primeira subida.
+  Os segredos do compose são de desenvolvimento.
+
 ## Conhecimento (fatia 3)
 
 Contratos: `src/features/knowledge/types.ts` e `src/lib/api/mock/knowledge.ts` do front. Todos
@@ -463,4 +497,34 @@ A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 - Chave revogada depois de salva: a chamada falha e cai no reserva, mas a tela não mostra `status: error`. Falta marcar o provedor quando a chamada responder `auth_failed`.
 - Não há rota para encerrar conversa (modo `closed`).
 - Mensagens de validação do Pydantic (`details`) ainda em inglês; o `message` principal já é em português.
+- Langfuse em produção: trocar todos os segredos do compose (`LANGFUSE_SALT`, `LANGFUSE_ENCRYPTION_KEY`, `LANGFUSE_NEXTAUTH_SECRET`, senhas do Postgres, ClickHouse, Redis e MinIO, login inicial), HTTPS na frente da tela e retenção dos dados no Langfuse (decisão 0015).
 - Admin global da plataforma: hoje o administrador pertence à empresa (MVP com um painel por empresa).
+
+## Ideias de melhoria
+
+Não são pendências: são caminhos que valem a pena quando houver demanda. Antes de implementar uma,
+apresente o plano (CLAUDE.md).
+
+### Mostrar à empresa o caminho e o custo de cada atendimento
+
+Ler do **nosso banco**, não do Langfuse. `agent_runs` e `llm_usage` já estão ligados pelo `run_id` e
+têm tudo o que o Langfuse mostra. O Langfuse continua sendo ferramenta interna de operação (decisão 0015).
+
+Por que não ler do Langfuse: ele guarda todas as empresas num projeto só, separadas apenas pelo `user`
+que nós preenchemos (a regra de multiempresa ficaria num filtro de consulta, fora do nosso banco); uma
+queda dele passaria a afetar o cliente; os dados chegam com atraso de segundos; e a API de leitura muda
+entre versões (na v4, `GET /api/public/traces` deixou de existir).
+
+- **Na conversa, "Por que foi para a equipe?"**: assistentes chamados, confiança de cada um, tempo
+  e motivo do transbordo, a partir do `agent_runs` da conversa. Respeita as permissões e a auditoria
+  da tela de Conversas.
+- **Na tela de IA, custo por atendimento ou por conversa**, além do custo por dia, etapa e modelo que
+  já existe.
+
+### Notas de qualidade no Langfuse
+
+Se a operação passar a avaliar as respostas no Langfuse (avaliações automáticas ou revisão humana),
+as notas seriam o primeiro dado que só ele tem. Nesse caso, **copiar as notas para o nosso banco**
+e mostrar de lá, em vez de a tela consultar o Langfuse. Avaliar resposta exige texto, e hoje ele não
+vai para o Langfuse: só com texto redigido, retenção curta e o jurídico de acordo (decisão 0015,
+"Quando rever").

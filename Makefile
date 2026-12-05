@@ -1,4 +1,4 @@
-.PHONY: install dev db migrate seed seed-vazio tunnel tunnel-url test test-unit test-all lint format typecheck check
+.PHONY: install dev db migrate seed seed-vazio tunnel tunnel-url observability observability-down test test-unit test-all lint format typecheck check
 
 install:        ## Instala as dependências (inclusive as de desenvolvimento)
 	uv sync
@@ -23,6 +23,12 @@ tunnel:         ## Túnel público para o Twilio (WhatsApp); depois, make tunnel
 
 tunnel-url:     ## A URL https://….trycloudflare.com do túnel, para o PUBLIC_API_URL do .env
 	docker compose logs tunnel 2>&1 | grep -o 'https://[a-z0-9-]*[.]trycloudflare[.]com' | tail -1
+
+observability:  ## Langfuse local (linha do tempo e custo de cada atendimento) em http://localhost:3001
+	docker compose --profile observability up -d langfuse-web langfuse-worker
+
+observability-down: ## Para o Langfuse (os dados ficam nos volumes)
+	docker compose --profile observability stop langfuse-web langfuse-worker langfuse-db langfuse-clickhouse langfuse-minio langfuse-redis
 
 test:           ## Testes com cobertura (falha abaixo de 90%)
 	uv run pytest --cov

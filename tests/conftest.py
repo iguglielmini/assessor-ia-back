@@ -35,6 +35,7 @@ from .fakes import (
     MemoryUnitOfWork,
     PlainHasher,
     RecordingSender,
+    RecordingTelemetry,
     SequentialTokens,
     SpyAgent,
     brain,
@@ -58,7 +59,14 @@ def settings() -> Settings:
         database_url="postgresql+asyncpg://unused/unused",
         telegram_polling=False,
         public_api_url="http://localhost:8000",
+        # O .env de quem desenvolve pode ter o Langfuse: os testes nunca enviam telemetria.
+        langfuse_host=None,
     )
+
+
+@pytest.fixture
+def telemetry() -> RecordingTelemetry:
+    return RecordingTelemetry()
 
 
 @pytest.fixture
@@ -155,6 +163,7 @@ def container(
     channels_store: ChannelsStore,
     telegram: FakeTelegram,
     twilio: FakeTwilio,
+    telemetry: RecordingTelemetry,
 ) -> Container:
     return build_container(
         settings,
@@ -176,6 +185,7 @@ def container(
         channels_uow=lambda: MemoryChannelsUnitOfWork(channels_store),
         telegram_api=telegram,
         twilio_api=twilio,
+        telemetry=telemetry,
     )
 
 

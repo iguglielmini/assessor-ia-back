@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import TracebackType
-from typing import Self
+from typing import Any, Self
 
 from assessoria.modules.agents.domain.models import AgentRun, Publication, RouterConfig, Specialist
 from assessoria.modules.ai.application.ports import (
@@ -77,6 +77,7 @@ from assessoria.shared.domain.llm import (
     Stage,
 )
 from assessoria.shared.domain.privacy import AuditAction, AuditEvent
+from assessoria.shared.domain.telemetry import CallOutcome, CallStart, RunOutcome, RunStart
 
 
 @dataclass
@@ -1342,3 +1343,33 @@ class FakeTwilio:
         if self.refuse is not None:
             raise TwilioRefused(self.refuse)
         self.sent.append((to, body, status_callback))
+
+
+class RecordingTelemetry:
+    """Telemetria falsa: guarda cada atendimento e cada chamada de modelo, com como terminou."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[CallStart, CallOutcome | None]] = []
+        self.runs: list[tuple[RunStart, RunOutcome | None]] = []
+        self.shut_down = False
+
+    def start_call(self, call: CallStart) -> _Ender:
+        index = len(self.calls)
+        self.calls.append((call, None))
+        return _Ender(lambda outcome: self.calls.__setitem__(index, (call, outcome)))
+
+    def start_run(self, run: RunStart) -> _Ender:
+        index = len(self.runs)
+        self.runs.append((run, None))
+        return _Ender(lambda outcome: self.runs.__setitem__(index, (run, outcome)))
+
+    def shutdown(self) -> None:
+        self.shut_down = True
+
+
+class _Ender:
+    def __init__(self, done: Callable[[Any], None]) -> None:
+        self._done = done
+
+    def end(self, outcome: Any) -> None:
+        self._done(outcome)

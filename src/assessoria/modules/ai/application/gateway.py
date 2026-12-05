@@ -5,6 +5,8 @@
 3. Tenta o principal; se ele falha, demora demais ou não tem chave, tenta o reserva.
 4. Cada tentativa vira uma linha em `llm_usage` (empresa, conversa, etapa, provedor, região,
    modelo, tokens, latência, custo em reais), **sem o texto**.
+5. E o mesmo, também sem texto, vai para a telemetria (Langfuse, decisão 0015), que monta a linha
+   do tempo de cada atendimento.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from decimal import Decimal
 from assessoria.shared.domain.ids import new_id
 from assessoria.shared.domain.llm import CallContext, Embeddings, LlmRequest, LlmResult, ModelUnavailable
 from assessoria.shared.domain.ports import Clock
+from assessoria.shared.domain.telemetry import CallOutcome, CallStart, NoTelemetry, Telemetry
 
 from ..domain import catalog
 from ..domain.models import LlmUsage, ModelInfo, OnLimit, ProviderId, ProviderKey
@@ -52,8 +55,10 @@ class ModelGateway:
         clock: Clock,
         rates: UsdBrl,
         timeout_seconds: float,
+        telemetry: Telemetry | None = None,
     ) -> None:
         self._uow = uow
+        self._telemetry: Telemetry = telemetry or NoTelemetry()
         self._providers = providers
         self._clock = clock
         self._rates = rates
@@ -80,20 +85,22 @@ class ModelGateway:
     ) -> tuple[T, ModelInfo]:
         attempts, keys = await self._plan(ctx)
         for attempt in attempts:
-            key = keys.get(attempt.model.provider)
+            model = attempt.model
+            span = self._telemetry.start_call(CallStart(ctx, model.provider.value, model.id, attempt.is_fallback))
+            key = keys.get(model.provider)
             if key is None:
-                await self._record(ctx, attempt, None, 0, "provider_not_connected")
+                span.end(await self._record(ctx, attempt, None, 0, "provider_not_connected"))
                 continue
             started = time.perf_counter()
             try:
-                result, tokens = await call(self._providers[attempt.model.provider], key.key, attempt.model)
+                result, tokens = await call(self._providers[model.provider], key.key, model)
             except ProviderFailure as failure:
                 # Só o código do erro: nada do texto enviado entra no log.
-                log.warning("modelo %s falhou (%s) na etapa %s", attempt.model.id, failure.kind, ctx.stage.value)
-                await self._record(ctx, attempt, None, _ms(started), failure.kind)
+                log.warning("modelo %s falhou (%s) na etapa %s", model.id, failure.kind, ctx.stage.value)
+                span.end(await self._record(ctx, attempt, None, _ms(started), failure.kind))
                 continue
-            await self._record(ctx, attempt, tokens, _ms(started), None)
-            return result, attempt.model
+            span.end(await self._record(ctx, attempt, tokens, _ms(started), None))
+            return result, model
         raise ModelUnavailable(ctx.stage.value)
 
     async def _plan(self, ctx: CallContext) -> tuple[list[_Attempt], dict[ProviderId, ProviderKey]]:
@@ -119,12 +126,13 @@ class ModelGateway:
 
     async def _record(
         self, ctx: CallContext, attempt: _Attempt, result: _Tokens | None, latency_ms: int, error: str | None
-    ) -> None:
+    ) -> CallOutcome:
         model = attempt.model
         input_tokens = result.input_tokens if result else 0
         output_tokens = result.output_tokens if result else 0
         usd_brl = await self._rates.current()
-        cost = (model.cost_usd(input_tokens, output_tokens) * usd_brl).quantize(Decimal("0.000001"))
+        cost_usd = model.cost_usd(input_tokens, output_tokens)
+        cost = (cost_usd * usd_brl).quantize(Decimal("0.000001"))
         usage = LlmUsage(
             id=new_id("lu"),
             company_id=ctx.company_id,
@@ -148,6 +156,16 @@ class ModelGateway:
         async with self._uow() as uow:
             await uow.usage.add(usage)
             await uow.commit()
+        return CallOutcome(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_usd=cost_usd,
+            cost_brl=cost,
+            usd_brl=usd_brl,
+            region=usage.region,
+            latency_ms=latency_ms,
+            error=error,
+        )
 
 
 def _ms(started: float) -> int:

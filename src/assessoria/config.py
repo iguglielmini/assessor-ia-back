@@ -46,6 +46,16 @@ class Settings(BaseSettings):
     #: Lê as mensagens do Telegram em segundo plano (`getUpdates`). Desligado nos testes.
     telegram_polling: bool = True
 
+    #: Langfuse hospedado por nós (decisão 0015): linha do tempo e custo de cada atendimento, só com
+    #: metadados. Sem as três variáveis, nada é enviado.
+    langfuse_host: str | None = None
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: SecretStr | None = None
+
+    @property
+    def langfuse_enabled(self) -> bool:
+        return bool(self.langfuse_host and self.langfuse_public_key and self.langfuse_secret_key)
+
     @model_validator(mode="after")
     def _production_needs_keys(self) -> Settings:
         if self.is_production:

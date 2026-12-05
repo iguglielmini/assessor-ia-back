@@ -25,6 +25,8 @@ services:
       # Dentro do Docker, o banco é o serviço "db" (no .env, é localhost).
       DATABASE_URL: postgresql+asyncpg://assessoria:assessoria@db:5432/assessoria
       ENVIRONMENT: development
+      # Idem para o Langfuse (perfil observability). Só vale se as chaves LANGFUSE_* estiverem no .env.
+      LANGFUSE_HOST: http://langfuse-web:3000
     ports: ["8000:8000"]
 
   # Túnel para o Twilio alcançar a API (WhatsApp): "make tunnel". Sem conta; a URL muda a cada vez.
@@ -34,5 +36,139 @@ services:
     command: tunnel --no-autoupdate --url http://api:8000
     depends_on: [api]
 
+  # ---------- Observabilidade: Langfuse hospedado por nós (decisão 0015) ----------
+  # Uso: make observability (tela em http://localhost:3001). Pesado: reserve uns 4 GB ao Docker.
+  # Baseado no docker-compose oficial do Langfuse v4, só com o necessário. Só a tela fica exposta;
+  # banco, ClickHouse, Redis e MinIO ficam na rede interna. Os segredos abaixo são de
+  # desenvolvimento: em produção, troque todos (veja docs/ARCHITECTURE.md).
+  langfuse-worker:
+    image: docker.langfuse.com/langfuse/langfuse-worker:${LANGFUSE_IMAGE_TAG:-4}
+    profiles: [observability]
+    restart: unless-stopped
+    depends_on: &langfuse-depends-on
+      langfuse-db: { condition: service_healthy }
+      langfuse-minio: { condition: service_healthy }
+      langfuse-redis: { condition: service_healthy }
+      langfuse-clickhouse: { condition: service_healthy }
+    environment: &langfuse-env
+      NEXTAUTH_URL: http://localhost:3001
+      DATABASE_URL: postgresql://langfuse:langfuse@langfuse-db:5432/langfuse
+      SALT: ${LANGFUSE_SALT:-assessoria-dev-salt}
+      ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+      # Não manda estatística de uso do Langfuse para fora.
+      TELEMETRY_ENABLED: "false"
+      CLICKHOUSE_MIGRATION_URL: clickhouse://langfuse-clickhouse:9000
+      CLICKHOUSE_URL: http://langfuse-clickhouse:8123
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+      CLICKHOUSE_CLUSTER_ENABLED: "false"
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://langfuse-minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+      LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+      LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: minio
+      LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://langfuse-minio:9000
+      LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+      REDIS_HOST: langfuse-redis
+      REDIS_PORT: "6379"
+      REDIS_AUTH: langfuseredis
+
+  langfuse-web:
+    image: docker.langfuse.com/langfuse/langfuse:${LANGFUSE_IMAGE_TAG:-4}
+    profiles: [observability]
+    restart: unless-stopped
+    depends_on: *langfuse-depends-on
+    ports: ["3001:3000"]
+    environment:
+      <<: *langfuse-env
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-assessoria-dev-nextauth}
+      # Na primeira subida, cria a organização, o projeto, as chaves da API e o login da tela.
+      # As chaves são as mesmas do .env.example (LANGFUSE_PUBLIC_KEY e LANGFUSE_SECRET_KEY).
+      LANGFUSE_INIT_ORG_ID: assessoria
+      LANGFUSE_INIT_ORG_NAME: AssessorIA
+      LANGFUSE_INIT_PROJECT_ID: assessoria-dev
+      LANGFUSE_INIT_PROJECT_NAME: AssessorIA (desenvolvimento)
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-pk-lf-assessoria-dev}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-assessoria-dev}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-admin@assessoria.local}
+      LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME:-Admin}
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-assessoria-dev}
+      # Sem cadastro aberto: só entra quem foi criado acima ou convidado.
+      AUTH_DISABLE_SIGNUP: "true"
+
+  langfuse-db:
+    image: postgres:17
+    profiles: [observability]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: langfuse
+      POSTGRES_PASSWORD: langfuse
+      POSTGRES_DB: langfuse
+      TZ: UTC
+      PGTZ: UTC
+    volumes: [langfuse_pg:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langfuse"]
+      interval: 3s
+      retries: 20
+
+  langfuse-clickhouse:
+    image: clickhouse/clickhouse-server:26.3.62.3
+    profiles: [observability]
+    restart: unless-stopped
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+    volumes:
+      - langfuse_clickhouse_data:/var/lib/clickhouse
+      - langfuse_clickhouse_logs:/var/log/clickhouse-server
+    healthcheck:
+      test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  langfuse-minio:
+    image: cgr.dev/chainguard/minio
+    profiles: [observability]
+    restart: unless-stopped
+    entrypoint: sh
+    # Cria o bucket "langfuse" antes de subir.
+    command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" /data'
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: miniosecret
+    volumes: [langfuse_minio_data:/data]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+
+  langfuse-redis:
+    image: redis:7
+    profiles: [observability]
+    restart: unless-stopped
+    command: --requirepass langfuseredis --maxmemory-policy noeviction
+    volumes: [langfuse_redis_data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "langfuseredis", "ping"]
+      interval: 3s
+      retries: 20
+
 volumes:
   pgdata:
+  langfuse_pg:
+  langfuse_clickhouse_data:
+  langfuse_clickhouse_logs:
+  langfuse_minio_data:
+  langfuse_redis_data:

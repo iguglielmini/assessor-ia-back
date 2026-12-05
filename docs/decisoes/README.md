@@ -23,6 +23,7 @@ explica a mudança. Assim dá para entender o histórico.
 | [0012](0012-telegram-por-leitura-continua.md) | Telegram lido por `getUpdates` dentro da API, não por webhook | Aceita |
 | [0013](0013-whatsapp-por-webhook-com-resposta-em-segundo-plano.md) | WhatsApp pelo Sandbox do Twilio: webhook assinado, resposta em segundo plano, túnel | Aceita |
 | [0014](0014-avisos-de-transbordo-por-consulta-e-sem-conteudo.md) | Avisos de transbordo por consulta periódica, deduzidos do estado e sem conteúdo | Aceita |
+| [0015](0015-observabilidade-no-langfuse-so-com-metadados.md) | Observabilidade no Langfuse hospedado por nós, só com metadados | Aceita |
 
 ## Modelo para uma decisão nova
 

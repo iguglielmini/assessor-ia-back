@@ -46,6 +46,16 @@ def create_app(container: Container | None = None, settings: Settings | None = N
         docs_url=None if settings.is_production else "/docs",
         redoc_url=None,
         openapi_url=None if settings.is_production else "/openapi.json",
+        # A telemetria nativa do FastAPI usa o OpenTelemetry (que veio com o Langfuse) e pode gravar o
+        # corpo das requisições e mensagens de exceção, ou exportar por variável de ambiente. Desligada
+        # de propósito (LGPD, regra 3): a única telemetria é a do Langfuse, só com metadados (decisão 0015).
+        telemetry={
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+            "operation_spans": False,
+            "auto_configure": False,
+        },
     )
     app.state.container = app_container
     install_error_handlers(app, settings.session_cookie_name)
