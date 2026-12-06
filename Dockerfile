@@ -11,6 +11,10 @@ RUN uv sync --locked --no-dev
 
 FROM python:3.13-slim-bookworm
 WORKDIR /app
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && python -m pip uninstall --yes pip \
+    && rm -rf /var/lib/apt/lists/*
 RUN useradd --create-home --uid 1000 app
 COPY --from=build --chown=app:app /app /app
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1

@@ -868,7 +868,9 @@ da imagem base).
    - action: aceite o PR do Dependabot, que troca o SHA e o comentário da versão juntos.
 3. **Não dá para atualizar agora?** Registre uma exceção justificada, com data:
    - pip-audit: uma linha `<ID> <AAAA-MM-DD> <motivo>` no `.pip-audit-ignore`;
-   - Trivy: comentário com motivo e data, e `<CVE> exp:AAAA-MM-DD`, no `.trivyignore`.
+   - Trivy: comentário com motivo e data, e `<CVE> exp:AAAA-MM-DD`, no `.trivyignore`. Falso positivo
+     de segredo deve ter uma allow-rule precisa por valor e caminho em `trivy-secret.yaml`; nunca
+     desligue o scanner.
    A exceção **vence na data**: o job volta a falhar até alguém rever. Exceção sem motivo ou sem
    data não passa no review. **Nunca** silencie desligando o passo, baixando a severidade ou tirando o
    `ignore-unfixed`.
