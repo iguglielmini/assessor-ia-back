@@ -112,11 +112,13 @@ async def test_uso_no_formato_do_front(
     assert res.status_code == 200
     body = res.json()
     assert set(body) == USAGE and body["currency"] == "BRL" and body["period"] == "7d"
-    assert body["totalCost"] == 0.06
+    # Custo chega com 4 casas: o front decide como mostrar (R$ 0,061), em vez de receber 0,06 ou 0.
+    assert body["totalCost"] == 0.0605
     assert set(body["month"]) == {"spent", "projected", "limit"}
-    assert body["byDay"][-1] == {"date": "2026-12-01", "costs": {"openai": 0.0, "gemini": 0.0, "anthropic": 0.06}}
+    assert body["byDay"][-1] == {"date": "2026-12-01", "costs": {"openai": 0.0, "gemini": 0.0, "anthropic": 0.0605}}
     assert [s["stage"] for s in body["byStage"]] == ["router", "specialists", "embeddings", "ocr", "audio"]
     assert all(set(s) == {"stage", "calls", "tokens", "cost", "seconds"} for s in body["byStage"])
+    assert next(s for s in body["byStage"] if s["stage"] == "specialists")["cost"] == 0.0605
     assert set(body["byModel"][0]) == BY_MODEL
     assert body["cache"] == {"readTokens": 0, "writeTokens": 0, "savings": 0.0}
     # As três conversas de demonstração começaram hoje; Larissa e Rafael foram transferidas.

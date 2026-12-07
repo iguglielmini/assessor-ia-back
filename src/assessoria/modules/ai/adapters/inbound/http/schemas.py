@@ -14,7 +14,9 @@ from assessoria.shared.infrastructure.http.schemas import CamelModel, UtcDatetim
 
 
 def _money(value: Decimal) -> float:
-    return float(value.quantize(Decimal("0.01")))
+    """Reais com 4 casas. Quem arredonda para exibir é o front: com 2 casas aqui, uma etapa barata
+    (busca no conhecimento, alguns segundos de áudio) chegava como 0 e a tela mostrava R$ 0,00."""
+    return float(value.quantize(Decimal("0.0001")))
 
 
 class ProviderOut(CamelModel):
