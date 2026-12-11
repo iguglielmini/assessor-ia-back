@@ -204,6 +204,37 @@ São gravados quando a empresa é criada. Depois disso, só mudam quando alguém
 - Gerente cuida de gerentes e funcionários; administradores, só outro administrador (`403 admin_only`).
 - Ninguém muda o próprio perfil ou acesso (`409 self_change`); a empresa nunca fica sem administrador ativo (`409 last_admin`).
 - Pessoa de outra empresa é tratada como inexistente (`404`), para não revelar ids.
+- **Limite de tentativas no login** (decisão 0020): 5 senhas erradas no mesmo e-mail em 15 minutos
+  bloqueiam por 1 minuto, dobrando a cada erro a mais até 15; 30 erros do mesmo IP em 15 minutos
+  bloqueiam o IP por 15 minutos. Bloqueado recebe `429 too_many_login_attempts` com `Retry-After`,
+  antes de a senha ser conferida. Senha certa zera o e-mail (o IP não). E-mail inexistente conta igual,
+  para o bloqueio não revelar quais contas existem. A tabela `login_attempts` guarda só o HMAC do e-mail
+  e do IP. Ajuste em `LOGIN_EMAIL_MAX_FAILURES`, `LOGIN_IP_MAX_FAILURES` e `LOGIN_WINDOW_MINUTES`
+  (0 desliga a regra).
+- **IP atrás do Next:** o uvicorn só usa o `X-Forwarded-For` de quem estiver em `FORWARDED_ALLOW_IPS`.
+  Em produção, aponte para o endereço do servidor do Next; sem isso, todo login parece vir do Next e
+  divide a mesma contagem por IP.
+
+## Saúde da API
+
+- `GET /health` (liveness): o processo responde. Não toca no banco, para um banco lento não fazer a
+  plataforma reiniciar a API à toa.
+- `GET /ready` (readiness): faz `SELECT 1` no banco com limite de 2 segundos. Falhou, devolve `503` e a
+  plataforma tira a instância do tráfego sem reiniciá-la. É o que o CI confere depois de subir a imagem
+  (prova que ela alcança o banco). No Cloud Run, use o `/ready` como startup e readiness probe, e o
+  `/health` como liveness.
+
+## Deploy em produção (obrigatório)
+
+Sem os itens abaixo a API sobe, mas fica errada em silêncio:
+
+| O quê | Por quê |
+|---|---|
+| **`FORWARDED_ALLOW_IPS`** com o endereço do servidor do Next (quem repassa as chamadas para a API) | O uvicorn só aceita o `X-Forwarded-For` de quem está nessa lista. Sem ela, todo login parece vir do Next: o limite por IP (decisão 0020) passa a contar todos os visitantes juntos, e 30 senhas erradas de qualquer pessoa bloqueiam o login de todo mundo por 15 minutos. Confirme no ambiente qual endereço chega de fato ao container (atrás do balanceador do Cloud Run pode não ser o IP do Next). |
+| **Cloud Run: startup e readiness probe em `GET /ready`** | Só manda tráfego para a instância quando ela alcança o banco, e tira do tráfego (sem reiniciar) se o banco cair. |
+| **Cloud Run: liveness probe em `GET /health`** | Reinicia só se o processo travar. Não use o `/ready` aqui: um banco lento faria a plataforma reiniciar todas as instâncias. |
+| `FIELD_CIPHER_KEY` e `BLIND_INDEX_KEY` | Sem elas a API não sobe com `ENVIRONMENT=production` (seção "Privacidade"). |
+| Usuários do banco separados | Migração com o `assessoria_migrator`, API com o `assessoria_app` (seção "Usuários do banco", proposta para produção). |
 
 ## Conversas (fatia 1)
 
@@ -840,7 +871,7 @@ não mudou: sem ela, o problema só aparece no próximo PR.
 Ordem dos jobs, do erro mais barato para o mais caro:
 
 ```text
-qualidade ─┬─> docker (build → Trivy → /health) ──> testes
+qualidade ─┬─> docker (build → Trivy → /ready) ──> testes
            └─> memoria
 dependencias (pip-audit, sozinho, em paralelo a tudo)
 ```
@@ -851,11 +882,16 @@ dependencias (pip-audit, sozinho, em paralelo a tudo)
 |---|---|---|---|
 | **Dependabot** | `.github/dependabot.yml` | toda semana: pacotes Python (`uv.lock`), actions do workflow e imagens base do `Dockerfile`; abre até 5 PRs por tipo | não falha; abre PR. Python espera **7 dias** depois de uma versão sair (versão maliciosa costuma ser retirada antes disso), e minor e patch vêm juntos num PR só |
 | **pip-audit** | job `dependencias`, `make audit` (`scripts/auditar_dependencias.sh`) | tudo que está travado no `uv.lock`, inclusive os grupos de desenvolvimento, contra a base de vulnerabilidades do PyPI | existe vulnerabilidade **com versão corrigida**. Sem correção, avisa e segue |
-| **Trivy** | job `docker`, depois do build e antes do `/health` | a imagem pronta: pacotes do Debian, o `.venv` da aplicação, o que vem na imagem base (inclusive as bibliotecas embutidas no pip) e segredos esquecidos em arquivo | **CRITICAL ou HIGH com versão corrigida**, ou um segredo. Um segundo passo gera o mesmo relatório em SARIF para a aba Security, sem bloquear |
+| **Trivy** | job `docker`, depois do build e antes do `/ready` | a imagem pronta: pacotes do Debian, o `.venv` da aplicação, o que vem na imagem base (inclusive as bibliotecas embutidas no pip) e segredos esquecidos em arquivo | **CRITICAL ou HIGH com versão corrigida**, ou um segredo. Um segundo passo gera o mesmo relatório em SARIF para a aba Security, sem bloquear |
 
 As duas ferramentas se completam: o pip-audit olha o que **declaramos** (`uv.lock`, antes do build); o
 Trivy olha o que **foi parar na imagem**, inclusive o que ninguém declarou (sistema operacional, pip
 da imagem base).
+
+A etapa final do `Dockerfile` (`runtime`) é montada **sem cache** no CI (`no-cache-filters: runtime` no
+build): o `apt-get upgrade` dela precisa rodar a cada build para pegar as correções do Debian. Com o cache
+do GitHub, a camada antiga voltava e o Trivy barrava CVE que já tinha correção (util-linux e glibc,
+dez/2026). A etapa de build, das dependências Python, continua com cache.
 
 ### Quando um job de segurança falha
 
@@ -933,7 +969,6 @@ A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 
 ## Pendências conhecidas
 
-- Limite de tentativas no login (rate limit por e-mail e IP) antes de expor na internet. O widget já tem o dele.
 - O limite de requisições fica na memória do processo. Troque por Redis antes de rodar mais de uma réplica.
 - Tela no front para a empresa copiar o código do widget e cadastrar os sites permitidos, o nome do assistente e o link da política. Hoje isso só vem do seed (`wk_aurora_demo`, `http://localhost:3000`).
 - O script do widget (o que a empresa cola no site) ainda não existe. A API dele está pronta.
@@ -943,7 +978,6 @@ A cobertura mínima é **90%** (`fail_under` no `pyproject.toml`).
 - Chaves de provedor por empresa. Se a plataforma ganhar um administrador global, as chaves podem passar a ser da plataforma, como diz o comentário no front.
 - **Processamento de documentos dentro da API.** Basta com uma réplica; com mais de uma, troque o `InProcessQueue` por um worker com fila (por exemplo, arq com Redis) implementando a mesma porta `ProcessingQueue`.
 - Documentos grandes: o arquivo fica no banco (até 20 MB, cifrado). Se o volume crescer, um `FileVault` em S3/GCS com cifra do lado do servidor substitui sem mexer nas regras.
-- Limite de tentativas no login: o que falta da fatia 4.
 - Avisos fora do sistema (e-mail, WhatsApp ou Telegram da pessoa da equipe) e "lido" por pessoa: hoje o aviso é deduzido do estado da conversa, sem tabela própria (decisão 0014).
 - WhatsApp: o atendimento roda em segundo plano no processo da API (se ela cair no meio, a mensagem fica sem resposta) e a trava por número é em memória. Com mais de uma instância, levar para uma fila com worker (decisão 0013).
 - WhatsApp em produção: número próprio aprovado pela Meta no lugar do Sandbox; mensagens iniciadas pela empresa exigem templates. `uncertain_delivery` (sem confirmação depois de um tempo) ainda não é gerado.

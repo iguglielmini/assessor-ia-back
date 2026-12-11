@@ -28,7 +28,7 @@ NEXT_PUBLIC_API_MOCK=false
 
 | E-mail | Senha | Perfil |
 |---|---|---|
-| italo.guglielmini@gmail.com | `demoAdmin` | Administrador |
+| admin@assessoria.example | `demoAdmin` | Administrador |
 | marina@auroracalcados.com.br | `demo` | Gerente |
 | bianca@auroracalcados.com.br | `demo` | Gerente |
 | carlos@auroracalcados.com.br | `demo` | Funcionário |
@@ -67,6 +67,15 @@ Sem elas, a API não sobe em produção. Em desenvolvimento são usadas chaves f
 
 **Atenção:** trocar essas chaves (ou passar a defini-las no `.env`) deixa ilegível o que já foi cifrado com as
 anteriores. Em desenvolvimento, recrie o banco e rode `make migrate` e `make seed` de novo.
+
+## Produção
+
+Antes do primeiro deploy, leia [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#deploy-em-produção-obrigatório).
+Dois itens são obrigatórios e a API não avisa quando faltam:
+
+- `FORWARDED_ALLOW_IPS` com o endereço do servidor do Next. Sem ele, o limite de tentativas de login conta
+  todos os visitantes como um IP só, e poucas senhas erradas bloqueiam o login de todo mundo.
+- No Cloud Run, `GET /ready` como startup e readiness probe, e `GET /health` como liveness.
 
 ## Comandos
 

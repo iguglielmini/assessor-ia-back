@@ -7,13 +7,15 @@ from datetime import datetime
 from types import TracebackType
 from typing import Self
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from assessoria.modules.identity.domain.login_throttle import LoginAttempts
 from assessoria.modules.identity.domain.models import Company, Session, User
 from assessoria.shared.domain.permissions import Role
 
-from .tables import CompanyRow, SessionRow, UserRow
+from .tables import CompanyRow, LoginAttemptRow, SessionRow, UserRow
 
 
 def _user(row: UserRow) -> User:
@@ -125,12 +127,39 @@ class SqlSessionRepository:
         )
 
 
+class SqlLoginAttemptRepository:
+    def __init__(self, db: AsyncSession) -> None:
+        self._db = db
+
+    async def get(self, key: str) -> LoginAttempts | None:
+        # FOR UPDATE: duas tentativas ao mesmo tempo na mesma chave contam uma depois da outra.
+        row = await self._db.scalar(select(LoginAttemptRow).where(LoginAttemptRow.key == key).with_for_update())
+        if row is None:
+            return None
+        return LoginAttempts(
+            key=row.key, failures=row.failures, first_failure_at=row.first_failure_at, locked_until=row.locked_until
+        )
+
+    async def save(self, attempts: LoginAttempts) -> None:
+        values = {
+            "failures": attempts.failures,
+            "first_failure_at": attempts.first_failure_at,
+            "locked_until": attempts.locked_until,
+        }
+        stmt = insert(LoginAttemptRow).values(key=attempts.key, **values)
+        await self._db.execute(stmt.on_conflict_do_update(index_elements=[LoginAttemptRow.key], set_=values))
+
+    async def delete(self, key: str) -> None:
+        await self._db.execute(delete(LoginAttemptRow).where(LoginAttemptRow.key == key))
+
+
 class SqlUnitOfWork:
     """Uma sessão do SQLAlchemy por caso de uso. Sem commit explícito, tudo é desfeito."""
 
     users: SqlUserRepository
     companies: SqlCompanyRepository
     sessions: SqlSessionRepository
+    login_attempts: SqlLoginAttemptRepository
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._factory = session_factory
@@ -140,6 +169,7 @@ class SqlUnitOfWork:
         self.users = SqlUserRepository(self._db)
         self.companies = SqlCompanyRepository(self._db)
         self.sessions = SqlSessionRepository(self._db)
+        self.login_attempts = SqlLoginAttemptRepository(self._db)
         return self
 
     async def __aexit__(

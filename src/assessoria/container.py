@@ -12,6 +12,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -53,10 +54,11 @@ from .modules.conversations.application.ports import AgentRuntime, ConversationU
 from .modules.conversations.application.settings import ChatSettingsService
 from .modules.identity.adapters.outbound.persistence.sqlalchemy import SqlUnitOfWork
 from .modules.identity.adapters.outbound.security import Argon2PasswordHasher, SecretTokenGenerator
-from .modules.identity.application.auth import AuthService
+from .modules.identity.application.auth import AuthService, LoginThrottle
 from .modules.identity.application.company import CompanyService
 from .modules.identity.application.ports import PasswordHasher, TokenGenerator, UnitOfWorkFactory
 from .modules.identity.application.team import TeamService
+from .modules.identity.domain.login_throttle import ThrottlePolicy
 from .modules.knowledge.adapters.outbound.background import InProcessQueue
 from .modules.knowledge.adapters.outbound.persistence.sqlalchemy import SqlKnowledgeUnitOfWork
 from .modules.knowledge.adapters.outbound.reader import FileReader
@@ -75,6 +77,9 @@ from .shared.infrastructure.http.rate_limit import SlidingWindowLimiter
 from .shared.infrastructure.privacy.audit import SqlAuditLog
 from .shared.infrastructure.privacy.crypto import AesGcmFieldCipher, HmacBlindIndex
 from .shared.infrastructure.privacy.redactor import RegexPiiRedactor
+
+#: A checagem de prontidão não pode ficar pendurada num banco lento: passou disso, não está pronta.
+READY_TIMEOUT_SECONDS = 2
 
 
 @dataclass
@@ -114,6 +119,21 @@ class Container:
             logging.getLogger(__name__).warning("não foi possível retomar o processamento dos documentos")
         if self.settings.telegram_polling:
             self.telegram_polling.start()
+
+    async def ready(self) -> bool:
+        """Se a API consegue atender: o banco responde a uma consulta simples em pouco tempo.
+
+        Sem banco configurado (testes com repositórios em memória), não há o que conferir.
+        """
+        if self.engine is None:
+            return True
+        try:
+            async with asyncio.timeout(READY_TIMEOUT_SECONDS), self.engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+        except (OSError, SQLAlchemyError, TimeoutError):
+            logging.getLogger(__name__).warning("banco indisponível na checagem de prontidão")
+            return False
+        return True
 
     async def close(self) -> None:
         await self.telegram_polling.close()
@@ -237,7 +257,7 @@ def build_container(
     whatsapp_sender = WhatsappSender(twilio_api, settings.public_api_url)
     return Container(
         settings=settings,
-        auth=AuthService(uow, hasher, tokens, clock, settings.session_ttl),
+        auth=AuthService(uow, hasher, tokens, clock, settings.session_ttl, _login_throttle(settings)),
         team=TeamService(uow, hasher, clock, releaser=inbox),
         company=CompanyService(uow),
         chat_settings=ChatSettingsService(conversations_uow),
@@ -273,4 +293,13 @@ def _telemetry(settings: Settings) -> Telemetry:
         public_key=str(settings.langfuse_public_key),
         secret_key=settings.langfuse_secret_key.get_secret_value(),
         environment=settings.environment,
+    )
+
+
+def _login_throttle(settings: Settings) -> LoginThrottle:
+    window = timedelta(minutes=settings.login_window_minutes)
+    return LoginThrottle(
+        index=HmacBlindIndex(settings.index_key),
+        by_email=ThrottlePolicy(settings.login_email_max_failures, window, timedelta(minutes=1), timedelta(minutes=15)),
+        by_ip=ThrottlePolicy(settings.login_ip_max_failures, window, window, window),
     )

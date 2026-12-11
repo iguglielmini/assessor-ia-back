@@ -14,6 +14,7 @@ from typing import Protocol, Self
 # Reexportado: a porta passou para `shared` porque o widget também emite tokens.
 from assessoria.shared.domain.ports import TokenGenerator as TokenGenerator
 
+from ..domain.login_throttle import LoginAttempts
 from ..domain.models import Company, Session, User
 
 
@@ -38,6 +39,14 @@ class SessionRepository(Protocol):
     async def revoke_all_for_user(self, user_id: str, at: datetime) -> None: ...
 
 
+class LoginAttemptRepository(Protocol):
+    """Erros de senha por chave (índice cego do e-mail ou do IP), para o limite de tentativas."""
+
+    async def get(self, key: str) -> LoginAttempts | None: ...
+    async def save(self, attempts: LoginAttempts) -> None: ...
+    async def delete(self, key: str) -> None: ...
+
+
 class UnitOfWork(Protocol):
     """Uma transação: tudo que o caso de uso grava entra junto ou não entra."""
 
@@ -47,6 +56,8 @@ class UnitOfWork(Protocol):
     def companies(self) -> CompanyRepository: ...
     @property
     def sessions(self) -> SessionRepository: ...
+    @property
+    def login_attempts(self) -> LoginAttemptRepository: ...
 
     async def __aenter__(self) -> Self: ...
     async def __aexit__(

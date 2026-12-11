@@ -10,7 +10,7 @@ COPY alembic.ini README.md ./
 RUN uv sync --locked --no-dev
 
 # Mesmo Python do estágio de build: o .venv copiado aponta para o python3.13 desta imagem.
-FROM python:3.13-slim-bookworm
+FROM python:3.13-slim-bookworm AS runtime
 WORKDIR /app
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \

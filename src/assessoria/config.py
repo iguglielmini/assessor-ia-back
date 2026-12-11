@@ -35,6 +35,15 @@ class Settings(BaseSettings):
     field_cipher_key: SecretStr | None = None
     blind_index_key: SecretStr | None = None
 
+    #: Limite de tentativas de login (senha errada). Por e-mail: `login_email_max_failures` erros em
+    #: `login_window_minutes` bloqueiam por 1 minuto, dobrando a cada erro a mais até 15. Por IP: um teto
+    #: maior, contra quem testa muitos e-mails do mesmo endereço. 0 desliga a regra.
+    #: O IP só é o do visitante se o uvicorn confiar no proxy na frente dele (FORWARDED_ALLOW_IPS);
+    #: sem isso, todos os logins parecem vir do mesmo endereço (o do Next) e dividem a mesma contagem.
+    login_email_max_failures: int = 5
+    login_ip_max_failures: int = 30
+    login_window_minutes: int = 15
+
     #: Chat do site (widget): validade do token do visitante e limite de requisições por minuto.
     widget_session_ttl_days: int = 30
     widget_rate_limit_per_minute: int = 30

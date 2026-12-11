@@ -2,7 +2,9 @@
 
 Uso: `uv run python -m assessoria.scripts.seed`
 
-Pode rodar de novo sem duplicar: quem já existe (pelo e-mail) é mantido como está.
+Pode rodar de novo sem duplicar: quem já existe (pelo id ou pelo e-mail) é mantido como está. A única
+coisa que muda numa pessoa que já existe é o e-mail, quando o de demonstração mudou (banco antigo); a
+senha nunca é trocada e nada é apagado.
 Em produção, recusa rodar: as senhas de demonstração são públicas no README.
 """
 
@@ -78,7 +80,7 @@ class DemoUser:
 
 
 DEMO_USERS = (
-    DemoUser("u_italo", "Ítalo Guglielmini", "italo.guglielmini@gmail.com", "demoAdmin", Role.ADMIN),
+    DemoUser("u_italo", "Ítalo Guglielmini", "admin@assessoria.example", "demoAdmin", Role.ADMIN),
     DemoUser("u_marina", "Marina Souza", "marina@auroracalcados.com.br", "demo", Role.MANAGER),
     DemoUser("u_bianca", "Bianca Rocha", "bianca@auroracalcados.com.br", "demo", Role.MANAGER),
     DemoUser("u_carlos", "Carlos Nunes", "carlos@auroracalcados.com.br", "demo", Role.AGENT),
@@ -94,13 +96,21 @@ ONLY_ADMIN = DEMO_USERS[:1]
 async def seed(
     uow_factory: UnitOfWorkFactory, hasher: PasswordHasher, users: tuple[DemoUser, ...] = DEMO_USERS
 ) -> list[str]:
-    """Devolve os e-mails criados nesta execução."""
+    """Devolve os e-mails criados nesta execução (os atualizados aparecem só na saída)."""
     created: list[str] = []
     now = datetime.now(UTC)
     async with uow_factory() as uow:
         if await uow.companies.get(AURORA.id) is None:
             await uow.companies.add(AURORA)
         for demo in users:
+            existing = await uow.users.get(demo.id)
+            if existing is not None:
+                # Banco antigo, de quando a pessoa de demonstração tinha outro e-mail: troca só o e-mail,
+                # se ninguém mais estiver usando o novo. Senha, perfil e o resto ficam como estão.
+                if existing.email != demo.email and await uow.users.get_by_email(demo.email) is None:
+                    await uow.users.save(replace(existing, email=demo.email))
+                    print(f"E-mail de demonstração atualizado: {demo.email}.")
+                continue
             if await uow.users.get_by_email(demo.email):
                 continue
             await uow.users.add(

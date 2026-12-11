@@ -1,8 +1,10 @@
+from dataclasses import replace
+
 from assessoria.config import Settings
 from assessoria.container import build_container
 from assessoria.main import create_app
 from assessoria.models import metadata
-from assessoria.scripts.seed import DEMO_USERS, seed
+from assessoria.scripts.seed import DEMO_USERS, ONLY_ADMIN, seed
 from tests.fakes import MemoryStore, MemoryUnitOfWork, PlainHasher
 
 
@@ -40,6 +42,37 @@ async def test_seed_nao_duplica() -> None:
     assert not store.users["u_paula"].active
 
 
+async def test_seed_atualiza_so_o_email_de_quem_ja_existe() -> None:
+    """Banco antigo: o administrador de demonstração foi criado com o e-mail anterior. O seed troca o
+    e-mail, mantém a senha (e o resto) e cria normalmente quem ainda não existe."""
+    store = MemoryStore()
+    await seed(lambda: MemoryUnitOfWork(store), PlainHasher(), ONLY_ADMIN)
+    old = replace(store.users["u_italo"], email="antigo@exemplo.com.br", password_hash="hash:senha-trocada")
+    store.users["u_italo"] = old
+
+    created = await seed(lambda: MemoryUnitOfWork(store), PlainHasher())
+
+    admin = store.users["u_italo"]
+    assert admin.email == "admin@assessoria.example"
+    assert admin == replace(old, email="admin@assessoria.example")  # só o e-mail mudou
+    assert "admin@assessoria.example" not in created
+    assert len(created) == len(DEMO_USERS) - 1 and len(store.users) == len(DEMO_USERS)
+    assert await seed(lambda: MemoryUnitOfWork(store), PlainHasher()) == []  # rodar de novo não muda nada
+
+
+async def test_seed_nao_toma_o_email_de_outra_pessoa() -> None:
+    """Se o e-mail novo já é de outra conta, a pessoa de demonstração fica com o antigo (nada quebra)."""
+    store = MemoryStore()
+    await seed(lambda: MemoryUnitOfWork(store), PlainHasher(), ONLY_ADMIN)
+    store.users["u_italo"] = replace(store.users["u_italo"], email="antigo@exemplo.com.br")
+    store.users["u_outra"] = replace(store.users["u_italo"], id="u_outra", email="admin@assessoria.example")
+
+    await seed(lambda: MemoryUnitOfWork(store), PlainHasher(), ONLY_ADMIN)
+
+    assert store.users["u_italo"].email == "antigo@exemplo.com.br"
+    assert store.users["u_outra"].email == "admin@assessoria.example"
+
+
 async def test_seed_das_conversas_nao_duplica() -> None:
     from assessoria.scripts.seed import seed_conversations
     from tests.fakes import ConversationStore, MemoryConversationUnitOfWork
@@ -55,7 +88,7 @@ async def test_seed_vazio_so_cria_o_administrador_e_o_chat() -> None:
     from tests.fakes import ConversationStore, MemoryConversationUnitOfWork, MemoryStore, MemoryUnitOfWork, PlainHasher
 
     store, chats = MemoryStore(), ConversationStore()
-    assert await seed(lambda: MemoryUnitOfWork(store), PlainHasher(), ONLY_ADMIN) == ["italo.guglielmini@gmail.com"]
+    assert await seed(lambda: MemoryUnitOfWork(store), PlainHasher(), ONLY_ADMIN) == ["admin@assessoria.example"]
     assert [u.role.value for u in store.users.values()] == ["admin"] and list(store.companies) == ["c_aurora"]
     assert await seed_chat_settings(lambda: MemoryConversationUnitOfWork(chats)) is True
     assert await seed_chat_settings(lambda: MemoryConversationUnitOfWork(chats)) is False  # idempotente

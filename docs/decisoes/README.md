@@ -28,6 +28,7 @@ explica a mudança. Assim dá para entender o histórico.
 | [0017](0017-nenhuma-imagem-ou-arquivo-do-cliente.md) | Nenhuma imagem ou arquivo do cliente é lido, baixado, guardado ou mostrado | Aceita |
 | [0018](0018-audio-do-cliente-transcrito-e-descartado.md) | Áudio do cliente é transcrito e descartado; ouvir o áudio fica para a mídia guardada | Aceita |
 | [0019](0019-seguranca-da-pipeline.md) | Segurança da pipeline: actions por SHA, pip-audit, Trivy e Dependabot | Aceita |
+| [0020](0020-limite-de-tentativas-de-login.md) | Limite de tentativas de login por e-mail e por IP, no Postgres | Aceita |
 
 ## Modelo para uma decisão nova
 

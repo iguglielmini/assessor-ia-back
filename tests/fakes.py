@@ -48,6 +48,7 @@ from assessoria.modules.conversations.domain.models import (
     Mode,
     WidgetSession,
 )
+from assessoria.modules.identity.domain.login_throttle import LoginAttempts
 from assessoria.modules.identity.domain.models import Company, Session, User
 from assessoria.modules.knowledge.application.ports import Page, SearchQuery, StoredFile, UnreadableDocument
 from assessoria.modules.knowledge.domain.models import (
@@ -89,6 +90,21 @@ class MemoryStore:
     companies: dict[str, Company] = field(default_factory=dict)
     users: dict[str, User] = field(default_factory=dict)
     sessions: dict[str, Session] = field(default_factory=dict)
+    login_attempts: dict[str, LoginAttempts] = field(default_factory=dict)
+
+
+class _LoginAttempts:
+    def __init__(self, data: dict[str, LoginAttempts]) -> None:
+        self._d = data
+
+    async def get(self, key: str) -> LoginAttempts | None:
+        return self._d.get(key)
+
+    async def save(self, attempts: LoginAttempts) -> None:
+        self._d[attempts.key] = attempts
+
+    async def delete(self, key: str) -> None:
+        self._d.pop(key, None)
 
 
 class _Users:
@@ -151,10 +167,16 @@ class MemoryUnitOfWork:
         self._store = store
 
     async def __aenter__(self) -> Self:
-        self._work = MemoryStore(dict(self._store.companies), dict(self._store.users), dict(self._store.sessions))
+        self._work = MemoryStore(
+            dict(self._store.companies),
+            dict(self._store.users),
+            dict(self._store.sessions),
+            dict(self._store.login_attempts),
+        )
         self.users = _Users(self._work.users)
         self.companies = _Companies(self._work.companies)
         self.sessions = _Sessions(self._work.sessions)
+        self.login_attempts = _LoginAttempts(self._work.login_attempts)
         return self
 
     async def __aexit__(
@@ -166,6 +188,7 @@ class MemoryUnitOfWork:
         self._store.companies = dict(self._work.companies)
         self._store.users = dict(self._work.users)
         self._store.sessions = dict(self._work.sessions)
+        self._store.login_attempts = dict(self._work.login_attempts)
 
 
 class PlainHasher:
