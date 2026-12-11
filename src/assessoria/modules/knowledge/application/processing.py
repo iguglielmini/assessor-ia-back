@@ -27,6 +27,7 @@ from assessoria.shared.domain.llm import (
 )
 from assessoria.shared.domain.ports import Clock
 from assessoria.shared.domain.privacy import PiiKind, PiiRedactor
+from assessoria.shared.domain.prompts import PROMPTS
 
 from ..domain.keywords import terms
 from ..domain.models import Chunk, Document, FileType, ProcessingStage
@@ -56,6 +57,21 @@ EMBEDDINGS_UNAVAILABLE = (
     "conectado na tela de IA e reprocesse."
 )
 FILE_MISSING = "O arquivo deste documento não foi encontrado. Envie de novo."
+
+
+def ocr_request(image: LlmImage) -> LlmRequest:
+    """Leitura do texto de uma imagem (foto ou página escaneada)."""
+    return PROMPTS.stamp(
+        "leitura",
+        LlmRequest(
+            system="Você transcreve texto de imagens de documentos de uma empresa.",
+            messages=(LlmMessage("user", OCR_PROMPT, images=(image,)),),
+            max_tokens=4096,
+        ),
+    )
+
+
+PROMPTS.register("leitura", lambda: ocr_request(LlmImage(b"", "image/png")))
 
 
 def split_text(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
@@ -162,12 +178,7 @@ class DocumentProcessor:
     async def _ocr(self, document: Document, image: LlmImage | None) -> str:
         if image is None:
             return ""
-        request = LlmRequest(
-            system="Você transcreve texto de imagens de documentos de uma empresa.",
-            messages=(LlmMessage("user", OCR_PROMPT, images=(image,)),),
-            max_tokens=4096,
-        )
-        result = await self._model.generate(CallContext(document.company_id, Stage.OCR), request)
+        result = await self._model.generate(CallContext(document.company_id, Stage.OCR), ocr_request(image))
         return result.text
 
     async def _advance(self, document: Document, stage: ProcessingStage, **changes: object) -> Document:

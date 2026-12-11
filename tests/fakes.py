@@ -71,6 +71,7 @@ from assessoria.modules.reports.application.ports import (
     Question,
     RunFact,
 )
+from assessoria.shared.domain.errors import Conflict
 from assessoria.shared.domain.llm import (
     AudioClip,
     CallContext,
@@ -703,6 +704,9 @@ class _Specialists:
     async def save(self, specialist: Specialist) -> None:
         self._d[specialist.id] = specialist
 
+    async def delete(self, specialist_id: str) -> None:
+        self._d.pop(specialist_id, None)
+
 
 class _Publications:
     def __init__(self, rows: list[Publication]) -> None:
@@ -712,7 +716,15 @@ class _Publications:
         mine = [p for p in self._rows if p.company_id == company_id]
         return max(mine, key=lambda p: p.version, default=None)
 
+    async def get(self, company_id: str, version: int) -> Publication | None:
+        return next((p for p in self._rows if p.company_id == company_id and p.version == version), None)
+
+    async def list(self, company_id: str) -> Sequence[Publication]:
+        return sorted((p for p in self._rows if p.company_id == company_id), key=lambda p: p.version, reverse=True)
+
     async def add(self, publication: Publication) -> None:
+        if await self.get(publication.company_id, publication.version):
+            raise Conflict("Outra pessoa colocou os agentes no ar agora há pouco.", code="publish_conflict")
         self._rows.append(publication)
 
 
