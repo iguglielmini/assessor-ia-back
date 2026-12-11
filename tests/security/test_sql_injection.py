@@ -170,7 +170,7 @@ async def engine() -> AsyncIterator[AsyncEngine]:
     await seed(lambda: SqlUnitOfWork(factory), Argon2PasswordHasher())
     await seed_conversations(lambda: SqlConversationUnitOfWork(factory, cipher, index), NOW)
     await seed_agents(lambda: SqlAgentsUnitOfWork(factory), NOW)
-    await seed_knowledge(lambda: SqlKnowledgeUnitOfWork(factory, cipher), NOW)
+    await seed_knowledge(lambda: SqlKnowledgeUnitOfWork(factory, cipher, index), NOW)
     await seed_ai_keys(lambda: SqlAiUnitOfWork(factory, cipher), {ProviderId.ANTHROPIC: "sk-ant-dev-123"}, NOW)
     yield engine
     await engine.dispose()

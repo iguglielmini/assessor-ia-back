@@ -28,6 +28,7 @@ from assessoria.shared.domain.llm import (
 from assessoria.shared.domain.ports import Clock
 from assessoria.shared.domain.privacy import PiiKind, PiiRedactor
 
+from ..domain.keywords import terms
 from ..domain.models import Chunk, Document, FileType, ProcessingStage
 from .ports import DocumentReader, KnowledgeUnitOfWorkFactory, UnreadableDocument
 
@@ -136,7 +137,7 @@ class DocumentProcessor:
             await self._fail(document, EMBEDDINGS_UNAVAILABLE)
             return
         chunks = [
-            Chunk(new_id("ch"), document.id, n, piece, vector, embeddings.model_id)
+            Chunk(new_id("ch"), document.id, n, piece, vector, embeddings.model_id, terms(piece))
             for n, (piece, vector) in enumerate(zip(pieces, embeddings.vectors, strict=True))
         ]
         async with self._uow() as uow:

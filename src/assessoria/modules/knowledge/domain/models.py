@@ -6,7 +6,7 @@ agendado, vencido, erro ou desativado. A validade tem início incluso e fim não
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 
@@ -140,6 +140,9 @@ class Chunk:
     embedding: tuple[float, ...]
     #: Modelo que gerou o vetor. A busca só compara vetores do mesmo modelo.
     embedding_model: str
+    #: Termos do texto e a frequência de cada um, para a busca por palavra-chave. Em claro só aqui,
+    #: na memória: o banco guarda cada termo como HMAC (ver `keywords`).
+    terms: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

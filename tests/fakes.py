@@ -51,6 +51,7 @@ from assessoria.modules.conversations.domain.models import (
 from assessoria.modules.identity.domain.login_throttle import LoginAttempts
 from assessoria.modules.identity.domain.models import Company, Session, User
 from assessoria.modules.knowledge.application.ports import Page, SearchQuery, StoredFile, UnreadableDocument
+from assessoria.modules.knowledge.domain.keywords import bm25, terms
 from assessoria.modules.knowledge.domain.models import (
     EMBEDDING_DIMENSIONS,
     Chunk,
@@ -1113,7 +1114,8 @@ class _Chunks:
     async def replace(self, document_id: str, chunks: Sequence[Chunk]) -> None:
         self._store.chunks[document_id] = list(chunks)
 
-    async def search(self, query: SearchQuery) -> Sequence[Passage]:
+    def _valid(self, query: SearchQuery) -> list[tuple[Document, Chunk]]:
+        """Os mesmos filtros do SQL (`_valid_now`): empresa, bases, nunca interna, pronto, vigente, versão nova."""
         docs, bases = self._store.documents, self._store.bases
 
         def current(d: Document) -> bool:
@@ -1126,18 +1128,61 @@ class _Chunks:
                 for o in docs.values()
             )
 
-        hits: list[Passage] = []
+        found: list[tuple[Document, Chunk]] = []
         for document_id, chunks in self._store.chunks.items():
             d = docs.get(document_id)
             if d is None or d.company_id != query.company_id or d.base_id not in query.base_ids:
                 continue
             if bases[d.base_id].internal or d.status(query.now) is not DocumentStatus.READY or not current(d):
                 continue
-            for c in chunks:
-                if c.embedding_model == query.embedding_model:
-                    score = _cosine(c.embedding, query.vector)
-                    hits.append(Passage(d.id, d.title, bases[d.base_id].name, c.text, round(score, 4)))
+            found.extend((d, c) for c in chunks)
+        return found
+
+    async def search(self, query: SearchQuery) -> Sequence[Passage]:
+        bases = self._store.bases
+        hits: list[Passage] = []
+        for d, c in self._valid(query):
+            if c.embedding_model == query.embedding_model:
+                score = _cosine(c.embedding, query.vector)
+                hits.append(Passage(d.id, d.title, bases[d.base_id].name, c.text, round(score, 4)))
         return sorted(hits, key=lambda p: p.score, reverse=True)[: query.limit]
+
+    async def keyword_search(self, query: SearchQuery) -> Sequence[Passage]:
+        if not query.terms:
+            return []
+        valid = self._valid(query)
+        wanted = set(query.terms)
+        matches = {c.id: {t: f for t, f in c.terms.items() if t in wanted} for _, c in valid}
+        matches = {chunk: found for chunk, found in matches.items() if found}
+        lengths = {c.id: sum(c.terms.values()) for _, c in valid}
+        df: dict[str, int] = {}
+        for found in matches.values():
+            for term in found:
+                df[term] = df.get(term, 0) + 1
+        average = sum(lengths.values()) / len(lengths) if lengths else 0.0
+        scores = bm25(matches, lengths, df, len(valid), average)
+        by_id = {c.id: (d, c) for d, c in valid}
+        best = sorted(scores, key=lambda chunk: scores[chunk], reverse=True)[: query.limit]
+        return [
+            Passage(
+                by_id[k][0].id,
+                by_id[k][0].title,
+                self._store.bases[by_id[k][0].base_id].name,
+                by_id[k][1].text,
+                round(scores[k], 4),
+            )
+            for k in best
+        ]
+
+    async def index_missing_terms(self, limit: int) -> int:
+        done = 0
+        for document_id, chunks in self._store.chunks.items():
+            for n, c in enumerate(chunks):
+                if done < limit and not c.terms:
+                    chunks[n] = replace(c, terms=terms(c.text) or {"": 0})
+                    done += 1
+            self._store.chunks[document_id] = chunks
+        return done
 
     async def sample(self, company_id: str, base_ids: Sequence[str], now: datetime, limit: int) -> Sequence[Passage]:
         docs, bases = self._store.documents, self._store.bases

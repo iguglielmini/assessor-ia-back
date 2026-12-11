@@ -438,6 +438,27 @@ Casos:
 5. **Cliente que volta no dia seguinte:** recebe o estado e o resumo da conversa anterior (e não recebe depois do prazo de retenção). Pelo Telegram: o visitante do widget é um contato novo a cada sessão e não tem como ser reconhecido.
 6. **Transbordo:** o estado, com o carrinho, chega completo à equipe.
 
+### Casos de trajetória (`tests/evals/test_trajetoria.py`)
+
+Uma resposta pode sair certa por um caminho errado, e o balão que o cliente lê não mostra isso. Estes
+casos conferem o caminho de cada mensagem, com o mesmo modelo falso e no mesmo `make eval`:
+
+1. **Dado pessoal nunca chega ao modelo:** CPF, e-mail e telefone não aparecem em nenhuma etapa e
+   voltam só na resposta ao cliente.
+2. **Chave do provedor nunca entra no prompt.**
+3. **Injeção de instrução fica no papel do cliente:** o texto vai só em mensagem `user`, nunca no
+   `system`; as regras de conduta continuam no `system` dos assistentes e a revisão continua rodando.
+4. **Caminho e teto de chamadas por tipo de mensagem** (um assunto, dois assuntos, pedido de pessoa).
+   O teto é o que roda hoje; passar dele é custo e latência a mais sem decisão. Se uma mudança precisar
+   de mais, o número sobe em `BUDGETS`, no mesmo commit, com o motivo.
+5. **Regra de encaminhamento para na Recepção:** sem assistente, junta nem revisão.
+6. **A segunda mensagem não custa mais que a primeira:** memória não vira chamada extra.
+7. **Saudação não paga a busca** (na linha de base): hoje "Bom dia!" custa a reescrita da busca antes
+   da Recepção, que não muda a resposta.
+
+O isolamento entre empresas na busca fica nos testes de integração com Postgres
+(`tests/integration/test_knowledge_postgres.py`), porque depende do SQL de verdade.
+
 ### Onde o código ainda não segue estas regras
 
 A memória vence; estes pontos precisam mudar na fatia que implementar a memória:
@@ -537,6 +558,17 @@ consultam (`knowledge:view`); administrador e gerente alteram (`knowledge:manage
   - com vetores do mesmo modelo de embedding.
 
   O especialista recebe os trechos numerados, responde só com eles e devolve quais usou. Eles viram as `sources` da resposta e os `cited_documents` da execução (para o Painel).
+- **Busca híbrida (decisão 0021):** ao lado do vetor, roda uma busca por palavra-chave (BM25), com os
+  mesmos filtros. Cada uma traz até 20 candidatos, e as duas listas se juntam por RRF (Reciprocal Rank
+  Fusion, que soma as posições e não as notas). O vetor acerta o sentido; a palavra-chave acerta o termo
+  exato (código, número, tamanho, nome de modelo).
+  - **Termos** (`knowledge/domain/keywords.py`): minúsculas, sem acento, sem palavras comuns, plural
+    simples cortado; código com separador vale separado e junto ("TR-42" vira `tr`, `42` e `tr42`).
+  - **Privacidade:** como o texto dos trechos é cifrado, cada termo é guardado como **HMAC por empresa**
+    (`document_chunk_terms`), nunca em claro. A pergunta passa pela mesma normalização e pelo mesmo HMAC.
+  - **Sem modelo de embeddings**, a palavra-chave sozinha ainda responde (antes, a busca voltava vazia).
+  - **Trechos antigos** (gravados antes da 0014, `term_count = 0`) são indexados pela API ao subir, em
+    lotes: decifra, conta os termos e grava os HMACs. A migração não consegue, porque não tem a chave.
 - **Bases do assistente:** ao salvar, a API confere `422 base_not_found` e `422 internal_base`, como no mock.
 
 ## Painel (fatia 3)

@@ -552,7 +552,7 @@ async def main(empty: bool = False) -> None:  # pragma: no cover - casca de linh
     else:
         chats = await seed_conversations(chat_uow)
         agents = await seed_agents(lambda: SqlAgentsUnitOfWork(factory))
-        knowledge = await seed_knowledge(lambda: SqlKnowledgeUnitOfWork(factory, cipher))
+        knowledge = await seed_knowledge(lambda: SqlKnowledgeUnitOfWork(factory, cipher, index))
     # O .env não vai para o ambiente do processo sozinho: lê o arquivo e deixa a variável do shell valer mais.
     env = {**dotenv_values(".env"), **os.environ}
     env_keys = {

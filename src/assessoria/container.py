@@ -117,6 +117,12 @@ class Container:
             await self.knowledge.resume()
         except (OSError, SQLAlchemyError):
             logging.getLogger(__name__).warning("não foi possível retomar o processamento dos documentos")
+        try:
+            indexed = await self.knowledge.index_missing_terms()
+            if indexed:
+                logging.getLogger(__name__).info("busca por palavra-chave: %d trecho(s) indexado(s)", indexed)
+        except (OSError, SQLAlchemyError):
+            logging.getLogger(__name__).warning("não foi possível indexar os trechos para a busca por palavra-chave")
         if self.settings.telegram_polling:
             self.telegram_polling.start()
 
@@ -200,7 +206,7 @@ def build_container(
             return SqlAgentsUnitOfWork(session_factory)
 
         def sql_knowledge_uow() -> SqlKnowledgeUnitOfWork:
-            return SqlKnowledgeUnitOfWork(session_factory, cipher)
+            return SqlKnowledgeUnitOfWork(session_factory, cipher, index)
 
         ai_uow = ai_uow or sql_ai_uow
         reports_reader = reports_reader or SqlReportsReader(session_factory, conversations_uow)

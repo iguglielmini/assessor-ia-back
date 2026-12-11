@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from assessoria.modules.knowledge.application.ports import SearchQuery, StoredFile
+from assessoria.modules.knowledge.domain.keywords import bm25, terms
 from assessoria.modules.knowledge.domain.models import (
     Chunk,
     Document,
@@ -21,9 +22,9 @@ from assessoria.modules.knowledge.domain.models import (
     Passage,
     ProcessingStage,
 )
-from assessoria.shared.domain.privacy import FieldCipher
+from assessoria.shared.domain.privacy import BlindIndex, FieldCipher
 
-from .tables import DocumentChunkRow, DocumentFileRow, DocumentRow, KnowledgeBaseRow
+from .tables import DocumentChunkRow, DocumentChunkTermRow, DocumentFileRow, DocumentRow, KnowledgeBaseRow
 
 _FINISHED = (ProcessingStage.DONE.value, ProcessingStage.FAILED.value)
 
@@ -172,11 +173,17 @@ class SqlFileVault:
 
 
 class SqlChunkRepository:
-    def __init__(self, db: AsyncSession, cipher: FieldCipher) -> None:
+    def __init__(self, db: AsyncSession, cipher: FieldCipher, index: BlindIndex) -> None:
         self._db = db
         self._cipher = cipher
+        self._index = index
+
+    def _term(self, company_id: str, term: str) -> str:
+        """O termo como HMAC da empresa: a mesma palavra em duas empresas vira códigos diferentes."""
+        return self._index.compute(term, scope=f"knowledge.terms:{company_id}")
 
     async def replace(self, document_id: str, chunks: Sequence[Chunk]) -> None:
+        # Os termos saem junto com os trechos (ON DELETE CASCADE).
         await self._db.execute(delete(DocumentChunkRow).where(DocumentChunkRow.document_id == document_id))
         self._db.add_all(
             DocumentChunkRow(
@@ -186,10 +193,44 @@ class SqlChunkRepository:
                 text_enc=self._cipher.encrypt(c.text, context=f"document_chunks.text:{c.id}"),
                 embedding=list(c.embedding),
                 embedding_model=c.embedding_model,
+                term_count=sum(c.terms.values()),
             )
             for c in chunks
         )
         await self._db.flush()
+        if any(c.terms for c in chunks):
+            company_id = await self._db.scalar(select(DocumentRow.company_id).where(DocumentRow.id == document_id))
+            self._db.add_all(
+                DocumentChunkTermRow(chunk_id=c.id, term=self._term(str(company_id), term), frequency=frequency)
+                for c in chunks
+                for term, frequency in c.terms.items()
+            )
+            await self._db.flush()
+
+    async def index_missing_terms(self, limit: int) -> int:
+        """Trechos gravados antes da busca por palavra-chave: decifra, conta os termos e grava os HMACs."""
+        rows = await self._db.execute(
+            select(DocumentChunkRow.id, DocumentChunkRow.text_enc, DocumentRow.company_id)
+            .join(DocumentRow, DocumentRow.id == DocumentChunkRow.document_id)
+            .where(DocumentChunkRow.term_count == 0)
+            .limit(limit)
+        )
+        done = 0
+        for chunk_id, text_enc, company_id in rows.all():
+            found = terms(self._open(chunk_id, text_enc))
+            # Trecho sem nenhum termo útil fica com 1, para não voltar a cada subida da API.
+            await self._db.execute(
+                update(DocumentChunkRow)
+                .where(DocumentChunkRow.id == chunk_id)
+                .values(term_count=max(sum(found.values()), 1))
+            )
+            self._db.add_all(
+                DocumentChunkTermRow(chunk_id=chunk_id, term=self._term(company_id, term), frequency=frequency)
+                for term, frequency in found.items()
+            )
+            done += 1
+        await self._db.flush()
+        return done
 
     async def sample(self, company_id: str, base_ids: Sequence[str], now: datetime, limit: int) -> Sequence[Passage]:
         if not base_ids:
@@ -245,6 +286,58 @@ class SqlChunkRepository:
             for chunk_id, text_enc, document_id, title, base_name, dist in rows.all()
         ]
 
+    async def keyword_search(self, query: SearchQuery) -> Sequence[Passage]:
+        if not query.base_ids or not query.terms:
+            return []
+        hashed = {self._term(query.company_id, t) for t in query.terms}
+        valid = _valid_now(query.company_id, query.base_ids, query.now)
+        total, average = (
+            await self._db.execute(
+                select(func.count(DocumentChunkRow.id), func.avg(DocumentChunkRow.term_count))
+                .join(DocumentRow, DocumentRow.id == DocumentChunkRow.document_id)
+                .join(KnowledgeBaseRow, KnowledgeBaseRow.id == DocumentRow.base_id)
+                .where(*valid)
+            )
+        ).one()
+        if not total:
+            return []
+        rows = await self._db.execute(
+            select(
+                DocumentChunkTermRow.chunk_id,
+                DocumentChunkTermRow.term,
+                DocumentChunkTermRow.frequency,
+                DocumentChunkRow.term_count,
+            )
+            .join(DocumentChunkRow, DocumentChunkRow.id == DocumentChunkTermRow.chunk_id)
+            .join(DocumentRow, DocumentRow.id == DocumentChunkRow.document_id)
+            .join(KnowledgeBaseRow, KnowledgeBaseRow.id == DocumentRow.base_id)
+            .where(*valid, DocumentChunkTermRow.term.in_(hashed))
+        )
+        matches: dict[str, dict[str, int]] = {}
+        lengths: dict[str, int] = {}
+        frequency_of: dict[str, int] = {}
+        for chunk_id, term, frequency, term_count in rows.all():
+            matches.setdefault(chunk_id, {})[term] = frequency
+            lengths[chunk_id] = term_count
+            frequency_of[term] = frequency_of.get(term, 0) + 1
+        scores = bm25(matches, lengths, frequency_of, int(total), float(average or 0))
+        best = sorted(scores, key=lambda c: scores[c], reverse=True)[: query.limit]
+        if not best:
+            return []
+        found = await self._db.execute(
+            select(
+                DocumentChunkRow.id, DocumentChunkRow.text_enc, DocumentRow.id, DocumentRow.title, KnowledgeBaseRow.name
+            )
+            .join(DocumentRow, DocumentRow.id == DocumentChunkRow.document_id)
+            .join(KnowledgeBaseRow, KnowledgeBaseRow.id == DocumentRow.base_id)
+            .where(DocumentChunkRow.id.in_(best))
+        )
+        by_id = {
+            chunk_id: Passage(document_id, title, base_name, self._open(chunk_id, text_enc), round(scores[chunk_id], 4))
+            for chunk_id, text_enc, document_id, title, base_name in found.all()
+        }
+        return [by_id[c] for c in best if c in by_id]
+
 
 def _valid_now(company_id: str, base_ids: Sequence[str], now: datetime) -> list[ColumnElement[bool]]:
     """Documentos que valem agora: da empresa e das bases pedidas, nunca de base interna, ativos, prontos,
@@ -275,16 +368,19 @@ class SqlKnowledgeUnitOfWork:
     files: SqlFileVault
     chunks: SqlChunkRepository
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession], cipher: FieldCipher) -> None:
+    def __init__(
+        self, session_factory: async_sessionmaker[AsyncSession], cipher: FieldCipher, index: BlindIndex
+    ) -> None:
         self._factory = session_factory
         self._cipher = cipher
+        self._index = index
 
     async def __aenter__(self) -> Self:
         self._db = self._factory()
         self.bases = SqlBaseRepository(self._db)
         self.documents = SqlDocumentRepository(self._db)
         self.files = SqlFileVault(self._db, self._cipher)
-        self.chunks = SqlChunkRepository(self._db, self._cipher)
+        self.chunks = SqlChunkRepository(self._db, self._cipher, self._index)
         return self
 
     async def __aexit__(

@@ -4,6 +4,7 @@
     "test_memoria.py::test_conversa_longa_mantem_pedido_e_promessa": "HISTORY_SIZE = 20 corta pedido e promessa do começo e não há resumo; a conversa de exemplo é gravada direto, sem passar pela extração do estado (passo 4)",
     "test_memoria.py::test_cliente_que_volta_no_dia_seguinte": "conversa nova começa sem o contexto da anterior (passo 5)",
     "test_memoria.py::test_transbordo_leva_o_estado_para_a_equipe": "o estado já é gravado (passo 3), mas a tela da equipe ainda não o recebe (passo 5)",
-    "test_intencoes.py::test_pergunta_so_de_frete_chama_so_entregas": "a base de Vendas tem o documento 'Frete grátis Nordeste' e Entregas não tem base: pelo conteúdo (decisão 0011) a Recepção chama Vendas junto. Resolve nos dados ou na precisão da Recepção, fora da memória"
+    "test_intencoes.py::test_pergunta_so_de_frete_chama_so_entregas": "a base de Vendas tem o documento 'Frete grátis Nordeste' e Entregas não tem base: pelo conteúdo (decisão 0011) a Recepção chama Vendas junto. Resolve nos dados ou na precisão da Recepção, fora da memória",
+    "test_trajetoria.py::test_saudacao_nao_paga_a_busca": "a Recepção só sabe que é saudação depois de responder; a busca (reescrita da pergunta, modelo leve) roda antes e custa uma chamada a mais em todo cumprimento. Resolve detectando saudação pura por regra, antes da busca"
   }
 }

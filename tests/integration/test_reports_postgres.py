@@ -58,7 +58,7 @@ async def sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     await seed(lambda: SqlUnitOfWork(factory), Argon2PasswordHasher())
     await seed_conversations(lambda: SqlConversationUnitOfWork(factory, CIPHER, INDEX), NOW)
     await seed_agents(lambda: SqlAgentsUnitOfWork(factory), NOW)
-    await seed_knowledge(lambda: SqlKnowledgeUnitOfWork(factory, CIPHER), NOW)
+    await seed_knowledge(lambda: SqlKnowledgeUnitOfWork(factory, CIPHER, INDEX), NOW)
     yield factory
     await engine.dispose()
 

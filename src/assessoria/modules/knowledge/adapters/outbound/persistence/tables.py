@@ -84,3 +84,17 @@ class DocumentChunkRow(Base):
     text_enc: Mapped[str] = mapped_column(Text)
     embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIMENSIONS))
     embedding_model: Mapped[str] = mapped_column(String(60))
+    #: Quantos termos o trecho tem (o tamanho que o BM25 usa). Zero: ainda não indexado.
+    term_count: Mapped[int] = mapped_column(Integer, server_default="0")
+
+
+class DocumentChunkTermRow(Base):
+    """Termos de cada trecho para a busca por palavra-chave. O termo é um HMAC por empresa (índice cego):
+    o texto dos trechos é cifrado, e um índice de palavras em claro o revelaria."""
+
+    __tablename__ = "document_chunk_terms"
+    __table_args__ = (Index("ix_document_chunk_terms_term", "term"),)
+
+    chunk_id: Mapped[str] = mapped_column(ForeignKey("document_chunks.id", ondelete="CASCADE"), primary_key=True)
+    term: Mapped[str] = mapped_column(String(64), primary_key=True)
+    frequency: Mapped[int] = mapped_column(Integer)

@@ -242,6 +242,20 @@ class KnowledgeService:
             self._queue.submit(document.id)
         return len(pending)
 
+    async def index_missing_terms(self, batch: int = 500) -> int:
+        """Ao subir a API: indexa para a busca por palavra-chave os trechos gravados antes dela (decisão 0021).
+
+        Em lotes, cada um na sua transação: uma base grande não segura o banco numa transação só.
+        """
+        total = 0
+        while True:
+            async with self._uow() as uow:
+                done = await uow.chunks.index_missing_terms(batch)
+                await uow.commit()
+            total += done
+            if done < batch:
+                return total
+
     async def _create(
         self,
         actor: Actor,

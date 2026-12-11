@@ -60,6 +60,8 @@ class SearchQuery:
     embedding_model: str
     now: datetime
     limit: int
+    #: Termos da pergunta (`keywords.query_terms`), para a busca por palavra-chave.
+    terms: tuple[str, ...] = ()
 
 
 class ChunkRepository(Protocol):
@@ -73,6 +75,14 @@ class ChunkRepository(Protocol):
         da empresa e das bases pedidas, nunca de base interna, ativos, prontos, dentro da validade e
         na versão mais nova que está pronta; com vetores do mesmo modelo de embedding.
         """
+        ...
+
+    async def keyword_search(self, query: SearchQuery) -> Sequence[Passage]:
+        """Os trechos com mais termos da pergunta (BM25), com os mesmos filtros de `search` e sem vetor."""
+        ...
+
+    async def index_missing_terms(self, limit: int) -> int:
+        """Indexa os termos de trechos gravados antes da busca por palavra-chave. Devolve quantos indexou."""
         ...
 
     async def sample(self, company_id: str, base_ids: Sequence[str], now: datetime, limit: int) -> Sequence[Passage]:

@@ -4,6 +4,7 @@ busca para os assistentes e a privacidade dos documentos (CPF e cartão nunca sa
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -234,6 +235,39 @@ async def test_busca_so_no_que_vale_agora(container: Container, store: MemorySto
     assert "d_frete" not in await found("frete nordeste") and v2 in await found("frete nordeste")
     await container.knowledge.update(marina, v2, DocumentPatch(active=False))
     assert "d_frete" in await found("frete nordeste")
+
+
+@pytest.mark.usefixtures("connected")
+async def test_busca_hibrida_acha_o_codigo_que_o_vetor_nao_ve(container: Container, store: MemoryStore) -> None:
+    """Vetor erra código e número ("TR-42"); a palavra-chave acerta, e a fusão põe o trecho certo em 1º."""
+    await processed(container)
+    code = await text(container, store, "Tênis Trilha Pro, modelo TR-42, couro e solado de borracha.", "Trilha Pro")
+    await text(container, store, "Tem tênis de corrida com tela respirável e solado macio.", "Corrida Leve")
+    hits = await container.retriever.search("c_aurora", ["b_promo"], "Tem o TR-42?")
+    assert hits[0].document_id == code
+
+
+@pytest.mark.usefixtures("connected")
+async def test_sem_modelo_de_embeddings_a_palavra_chave_ainda_acha(
+    container: Container, store: MemoryStore, ai_store: AiStore
+) -> None:
+    await processed(container)
+    code = await text(container, store, "Tênis Trilha Pro, modelo TR-42, couro e solado de borracha.", "Trilha Pro")
+    ai_store.keys.clear()  # nenhum provedor responde aos vetores
+    hits = await container.retriever.search("c_aurora", ["b_promo"], "TR-42")
+    assert [p.document_id for p in hits] == [code]
+
+
+@pytest.mark.usefixtures("connected")
+async def test_ao_subir_indexa_os_termos_de_trechos_antigos(
+    container: Container, knowledge_store: KnowledgeStore
+) -> None:
+    """Trecho gravado antes da busca por palavra-chave (sem termos) é indexado quando a API sobe."""
+    await processed(container)
+    document_id, chunks = next(iter(knowledge_store.chunks.items()))
+    knowledge_store.chunks[document_id] = [replace(c, terms={}) for c in chunks]
+    await container.start()
+    assert all(c.terms for c in knowledge_store.chunks[document_id])
 
 
 async def test_busca_sem_modelo_de_embeddings_devolve_vazio(container: Container) -> None:

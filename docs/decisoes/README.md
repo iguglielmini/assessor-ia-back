@@ -29,6 +29,7 @@ explica a mudança. Assim dá para entender o histórico.
 | [0018](0018-audio-do-cliente-transcrito-e-descartado.md) | Áudio do cliente é transcrito e descartado; ouvir o áudio fica para a mídia guardada | Aceita |
 | [0019](0019-seguranca-da-pipeline.md) | Segurança da pipeline: actions por SHA, pip-audit, Trivy e Dependabot | Aceita |
 | [0020](0020-limite-de-tentativas-de-login.md) | Limite de tentativas de login por e-mail e por IP, no Postgres | Aceita |
+| [0021](0021-busca-hibrida-com-termos-em-hmac.md) | Busca híbrida: vetor e palavra-chave com termos em HMAC, juntos por RRF | Aceita |
 
 ## Modelo para uma decisão nova
 
