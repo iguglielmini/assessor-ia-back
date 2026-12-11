@@ -19,6 +19,7 @@ from assessoria.container import build_container
 from assessoria.main import create_app
 from assessoria.modules.identity.adapters.outbound.persistence.sqlalchemy import SqlUnitOfWork
 from assessoria.modules.identity.adapters.outbound.security import Argon2PasswordHasher
+from assessoria.modules.identity.domain.login_throttle import LoginAttempts
 from assessoria.modules.identity.domain.models import Session
 from assessoria.scripts.seed import seed
 from assessoria.shared.infrastructure.db import make_engine, make_session_factory
@@ -30,7 +31,7 @@ TABLES = (
     "conversations, messages, handoffs, ai_provider_keys, ai_stages, ai_budgets, llm_usage, "
     "agent_router_drafts, agent_specialists, agent_publications, agent_runs, exchange_rates, "
     "knowledge_bases, documents, document_files, document_chunks, channel_telegram, channel_events, "
-    "channel_whatsapp, channel_inbound_ids, conversation_states"
+    "channel_whatsapp, channel_inbound_ids, conversation_states, login_attempts"
 )
 pytestmark = pytest.mark.skipif(not URL, reason="defina TEST_DATABASE_URL para rodar contra o Postgres")
 
@@ -95,13 +96,34 @@ async def test_repositorios_sql(factory: object) -> None:
         assert (await uow.users.get("u_carlos")).name == "Carlos Nunes"
 
 
+async def test_tentativas_de_login_sql(factory: object) -> None:
+    uow_factory = factory  # type: ignore[assignment]
+    now = datetime.now(UTC)
+    async with uow_factory() as uow:  # type: ignore[operator]
+        assert await uow.login_attempts.get("k1") is None
+        await uow.login_attempts.save(LoginAttempts("k1", 1, now))
+        await uow.commit()
+    async with uow_factory() as uow:  # type: ignore[operator]
+        # Gravar de novo a mesma chave atualiza (upsert), não duplica.
+        await uow.login_attempts.save(LoginAttempts("k1", 5, now, now + timedelta(minutes=1)))
+        await uow.commit()
+    async with uow_factory() as uow:  # type: ignore[operator]
+        saved = await uow.login_attempts.get("k1")
+        assert (saved.failures, saved.locked_until is not None) == (5, True)
+        await uow.login_attempts.delete("k1")
+        await uow.login_attempts.delete("nada")  # apagar o que não existe não dá erro
+        await uow.commit()
+    async with uow_factory() as uow:  # type: ignore[operator]
+        assert await uow.login_attempts.get("k1") is None
+
+
 async def test_fluxo_completo_com_argon2(factory: object) -> None:
     assert URL
     settings = Settings(environment="test", database_url=URL)
     container = build_container(settings)
     app = create_app(container, settings)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
-        res = await c.post("/auth/login", json={"email": "italo.guglielmini@gmail.com", "password": "demoAdmin"})
+        res = await c.post("/auth/login", json={"email": "admin@assessoria.example", "password": "demoAdmin"})
         assert res.status_code == 200
         new = {"name": "Ana Ribeiro", "email": "ana@aurora.com.br", "role": "agent", "temporaryPassword": "abcd1234"}
         member = (await c.post("/team/members", json=new)).json()

@@ -11,8 +11,10 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 @router.post("/login")
-async def login(body: LoginIn, response: Response, container: ContainerDep) -> SessionUserOut:
-    result = await container.auth.login(body.email, body.password)
+async def login(body: LoginIn, request: Request, response: Response, container: ContainerDep) -> SessionUserOut:
+    # O IP entra no limite de tentativas. Atrás do Next, só é o do visitante com FORWARDED_ALLOW_IPS.
+    client_ip = request.client.host if request.client else None
+    result = await container.auth.login(body.email, body.password, client_ip)
     settings = container.settings
     response.set_cookie(
         settings.session_cookie_name,

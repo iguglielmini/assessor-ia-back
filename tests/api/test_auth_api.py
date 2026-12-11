@@ -66,6 +66,39 @@ async def test_primeiro_acesso(client: httpx.AsyncClient, login: Login) -> None:
     assert ok.json()["mustChangePassword"] is False
 
 
+async def test_muitas_senhas_erradas_devolvem_429_com_retry_after(client: httpx.AsyncClient) -> None:
+    body = {"email": "marina@auroracalcados.com.br", "password": "errada"}
+    for _ in range(5):
+        assert (await client.post("/auth/login", json=body)).status_code == 401
+    blocked = await client.post("/auth/login", json={**body, "password": "demo"})
+    assert blocked.status_code == 429
+    assert blocked.json()["code"] == "too_many_login_attempts"
+    assert blocked.headers["Retry-After"] == "60"
+    assert "set-cookie" not in blocked.headers
+
+
+class _DeadEngine:
+    def connect(self) -> "_DeadEngine":
+        return self
+
+    async def __aenter__(self) -> None:
+        raise OSError("banco fora do ar")
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+
+async def test_ready_confere_o_banco(
+    client: httpx.AsyncClient, container: Container, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert (await client.get("/ready")).json() == {"status": "ok"}
+    monkeypatch.setattr(container, "engine", _DeadEngine())
+    down = await client.get("/ready")
+    assert (down.status_code, down.json()) == (503, {"status": "unavailable"})
+    # O /health não depende do banco: a instância não é reiniciada por isso.
+    assert (await client.get("/health")).status_code == 200
+
+
 async def test_rota_inexistente_saude_e_docs(client: httpx.AsyncClient, container: Container) -> None:
     assert (await client.get("/health")).json() == {"status": "ok"}
     missing = await client.get("/nada")

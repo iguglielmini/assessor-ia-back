@@ -21,7 +21,7 @@ concurrency:
 
 # Pipeline em estágios, do erro mais barato para o mais caro:
 #   1. qualidade (lint, formatação, tipos) e dependencias (pip-audit), em paralelo, sem depender de nada;
-#   2. docker (build, scan da imagem com Trivy, subida e /health), depois da qualidade;
+#   2. docker (build, scan da imagem com Trivy, subida e /ready), depois da qualidade;
 #   3. testes e cobertura, depois do docker.
 # Em paralelo ao docker e aos testes, depois da qualidade, roda a avaliação da memória (job `memoria`).
 #
@@ -221,7 +221,7 @@ jobs:
           category: trivy-imagem
 
       # Sobe o container como em produção: aplica as migrações num banco vazio e abre a API.
-      - name: Sobe o container e confere o /health
+      - name: Sobe o container e confere o /ready
         run: |
           docker run -d --name api --network host \
             -e DATABASE_URL=postgresql+asyncpg://assessoria:assessoria@localhost:5432/assessoria \
@@ -229,9 +229,9 @@ jobs:
             -e TELEGRAM_POLLING=false \
             assessoria-api:ci
           for _ in $(seq 1 30); do
-            if curl -fsS http://localhost:8000/health; then
+            if curl -fsS http://localhost:8000/ready; then
               echo
-              echo "API respondeu no /health."
+              echo "API respondeu no /ready."
               exit 0
             fi
             if [ "$(docker inspect -f '{{.State.Running}}' api)" != "true" ]; then
@@ -240,6 +240,6 @@ jobs:
             fi
             sleep 2
           done
-          echo "A API não respondeu no /health. Logs do container:"
+          echo "A API não respondeu no /ready. Logs do container:"
           docker logs api
           exit 1

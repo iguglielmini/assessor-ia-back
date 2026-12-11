@@ -69,6 +69,11 @@ SETTINGS = Settings(
     database_url=APP_URL,
     telegram_polling=False,
     widget_rate_limit_per_minute=10_000,
+    # Os payloads vão como senha, todos no mesmo e-mail e IP: com o limite de login ligado, o sexto já
+    # seria 429. Aqui o assunto é SQL injection; o limite tem testes próprios
+    # (tests/unit/test_login_throttle.py e tests/api/test_auth_api.py).
+    login_email_max_failures=0,
+    login_ip_max_failures=0,
     langfuse_host=None,
 )
 NOW = datetime(2026, 12, 1, 12, tzinfo=UTC)

@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 from .config import Settings
 from .container import Container, build_container
@@ -63,9 +64,19 @@ def create_app(container: Container | None = None, settings: Settings | None = N
     # Segunda barreira (LGPD): nenhum log sai com CPF, telefone, e-mail ou cartão.
     install_log_redaction(app_container.redactor)
 
+    # /health: o processo está de pé (liveness). Não toca no banco, para um banco lento não fazer a
+    # plataforma reiniciar a API à toa.
     @app.get("/health", tags=["infra"])
     async def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    # /ready: a API consegue atender (readiness). Confere o banco; 503 tira a instância do tráfego até
+    # ele voltar, sem reiniciá-la.
+    @app.get("/ready", tags=["infra"], response_model=None)
+    async def ready() -> dict[str, str] | JSONResponse:
+        if await app_container.ready():
+            return {"status": "ok"}
+        return JSONResponse({"status": "unavailable"}, status_code=503)
 
     app.include_router(auth_router.router)
     app.include_router(team_router.router)

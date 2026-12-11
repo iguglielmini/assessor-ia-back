@@ -48,8 +48,10 @@ services:
       DATABASE_URL: postgresql+asyncpg://assessoria_app:assessoria_app@db:5432/assessoria_fuzz
       MIGRATION_DATABASE_URL: postgresql+asyncpg://assessoria_migrator:assessoria_migrator@db:5432/assessoria_fuzz
       TELEGRAM_POLLING: "false"
-      # O fuzz manda centenas de requisições ao widget do mesmo IP.
+      # O fuzz manda centenas de requisições ao widget e ao login do mesmo IP.
       WIDGET_RATE_LIMIT_PER_MINUTE: "100000"
+      LOGIN_EMAIL_MAX_FAILURES: "0"
+      LOGIN_IP_MAX_FAILURES: "0"
     command:
       - sh
       - -c

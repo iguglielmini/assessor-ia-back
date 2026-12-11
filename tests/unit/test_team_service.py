@@ -10,7 +10,7 @@ from tests.fakes import MemoryStore
 
 async def actor(container: Container, who: str) -> Actor:
     emails = {
-        "admin": ("italo.guglielmini@gmail.com", "demoAdmin"),
+        "admin": ("admin@assessoria.example", "demoAdmin"),
         "marina": ("marina@auroracalcados.com.br", "demo"),
         "carlos": ("carlos@auroracalcados.com.br", "demo"),
     }

@@ -42,7 +42,7 @@ from .fakes import (
 )
 
 PASSWORDS = {
-    "admin": ("italo.guglielmini@gmail.com", "demoAdmin"),
+    "admin": ("admin@assessoria.example", "demoAdmin"),
     "marina": ("marina@auroracalcados.com.br", "demo"),
     "bianca": ("bianca@auroracalcados.com.br", "demo"),
     "carlos": ("carlos@auroracalcados.com.br", "demo"),
