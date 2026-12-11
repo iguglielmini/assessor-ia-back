@@ -871,7 +871,7 @@ não mudou: sem ela, o problema só aparece no próximo PR.
 Ordem dos jobs, do erro mais barato para o mais caro:
 
 ```text
-qualidade ─┬─> docker (build → Trivy → /health) ──> testes
+qualidade ─┬─> docker (build → Trivy → /ready) ──> testes
            └─> memoria
 dependencias (pip-audit, sozinho, em paralelo a tudo)
 ```
@@ -882,11 +882,16 @@ dependencias (pip-audit, sozinho, em paralelo a tudo)
 |---|---|---|---|
 | **Dependabot** | `.github/dependabot.yml` | toda semana: pacotes Python (`uv.lock`), actions do workflow e imagens base do `Dockerfile`; abre até 5 PRs por tipo | não falha; abre PR. Python espera **7 dias** depois de uma versão sair (versão maliciosa costuma ser retirada antes disso), e minor e patch vêm juntos num PR só |
 | **pip-audit** | job `dependencias`, `make audit` (`scripts/auditar_dependencias.sh`) | tudo que está travado no `uv.lock`, inclusive os grupos de desenvolvimento, contra a base de vulnerabilidades do PyPI | existe vulnerabilidade **com versão corrigida**. Sem correção, avisa e segue |
-| **Trivy** | job `docker`, depois do build e antes do `/health` | a imagem pronta: pacotes do Debian, o `.venv` da aplicação, o que vem na imagem base (inclusive as bibliotecas embutidas no pip) e segredos esquecidos em arquivo | **CRITICAL ou HIGH com versão corrigida**, ou um segredo. Um segundo passo gera o mesmo relatório em SARIF para a aba Security, sem bloquear |
+| **Trivy** | job `docker`, depois do build e antes do `/ready` | a imagem pronta: pacotes do Debian, o `.venv` da aplicação, o que vem na imagem base (inclusive as bibliotecas embutidas no pip) e segredos esquecidos em arquivo | **CRITICAL ou HIGH com versão corrigida**, ou um segredo. Um segundo passo gera o mesmo relatório em SARIF para a aba Security, sem bloquear |
 
 As duas ferramentas se completam: o pip-audit olha o que **declaramos** (`uv.lock`, antes do build); o
 Trivy olha o que **foi parar na imagem**, inclusive o que ninguém declarou (sistema operacional, pip
 da imagem base).
+
+A etapa final do `Dockerfile` (`runtime`) é montada **sem cache** no CI (`no-cache-filters: runtime` no
+build): o `apt-get upgrade` dela precisa rodar a cada build para pegar as correções do Debian. Com o cache
+do GitHub, a camada antiga voltava e o Trivy barrava CVE que já tinha correção (util-linux e glibc,
+dez/2026). A etapa de build, das dependências Python, continua com cache.
 
 ### Quando um job de segurança falha
 

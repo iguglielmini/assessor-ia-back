@@ -171,6 +171,10 @@ jobs:
           tags: assessoria-api:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          # A etapa final (runtime) nunca usa cache: o `apt-get upgrade` dela precisa rodar a cada build para
+          # pegar as correções de segurança do Debian. Com cache, a camada antiga voltava e o Trivy barrava
+          # CVE que já tinha correção. A etapa de build (dependências Python) continua com cache.
+          no-cache-filters: runtime
 
       # Scan da imagem pronta (sistema do Debian + pacotes Python instalados). Bloqueia só CRITICAL e
       # HIGH que já têm correção: sem correção não há o que atualizar. Exceções só no .trivyignore.
