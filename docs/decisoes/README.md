@@ -30,6 +30,7 @@ explica a mudança. Assim dá para entender o histórico.
 | [0019](0019-seguranca-da-pipeline.md) | Segurança da pipeline: actions por SHA, pip-audit, Trivy e Dependabot | Aceita |
 | [0020](0020-limite-de-tentativas-de-login.md) | Limite de tentativas de login por e-mail e por IP, no Postgres | Aceita |
 | [0021](0021-busca-hibrida-com-termos-em-hmac.md) | Busca híbrida: vetor e palavra-chave com termos em HMAC, juntos por RRF | Aceita |
+| [0022](0022-versao-dos-moldes-e-das-publicacoes.md) | Versão dos moldes de prompt e das publicações dos agentes | Aceita |
 
 ## Modelo para uma decisão nova
 

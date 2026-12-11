@@ -34,6 +34,8 @@ class AgentSpecialistRow(Base):
     draft: Mapped[dict[str, Any]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime())
     updated_at: Mapped[datetime] = mapped_column(UtcDateTime())
+    #: Marcado para remoção; a linha sai de vez na próxima publicação (decisão 0022).
+    removed_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
 
 
 class AgentPublicationRow(Base):

@@ -33,6 +33,7 @@ from assessoria.modules.conversations.adapters.outbound.persistence.sqlalchemy i
 from assessoria.modules.identity.adapters.outbound.persistence.sqlalchemy import SqlUnitOfWork
 from assessoria.modules.identity.adapters.outbound.security import Argon2PasswordHasher
 from assessoria.scripts.seed import AURORA_ROUTER, VENDAS, seed, seed_agents, seed_ai_keys, seed_conversations
+from assessoria.shared.domain.errors import Conflict
 from assessoria.shared.infrastructure.db import make_engine, make_session_factory
 from assessoria.shared.infrastructure.privacy.crypto import AesGcmFieldCipher, HmacBlindIndex
 from tests.fakes import FakeProvider, FakeRateSource, brain
@@ -117,6 +118,40 @@ async def test_rascunho_publicacao_e_execucao(db: tuple[AsyncEngine, async_sessi
         run = (await conn.execute(text("SELECT outcome, handoff, intents FROM agent_runs"))).one()
     assert run[0] == "handoff" and run[1] == "no_answer"
     assert run[2] == [{"agentId": "a_vendas", "agentName": "Vendas", "confidence": 0.79, "selected": True}]
+
+
+async def test_remocao_pendente_historico_e_publicacao_simultanea(
+    db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, factory = db
+
+    def uow() -> SqlAgentsUnitOfWork:
+        return SqlAgentsUnitOfWork(factory)
+
+    await seed_agents(uow, NOW)
+    async with uow() as agents:
+        vendas = await agents.specialists.get("a_vendas")
+        assert vendas is not None and vendas.removed_at is None
+        await agents.specialists.save(replace(vendas, removed_at=NOW))
+        await agents.specialists.delete("a_entregas")
+        latest = await agents.publications.latest("c_aurora")
+        assert latest is not None
+        await agents.publications.add(replace(latest, version=2, published_at=NOW))
+        await agents.commit()
+
+    async with uow() as agents:
+        vendas = await agents.specialists.get("a_vendas")
+        assert vendas is not None and vendas.removed_at == NOW and vendas.removed
+        assert await agents.specialists.get("a_entregas") is None
+        assert [p.version for p in await agents.publications.list("c_aurora")] == [2, 1]
+        assert await agents.publications.list("c_outra") == []
+        one = await agents.publications.get("c_aurora", 1)
+        assert one is not None and one.specialist("a_vendas") == VENDAS
+        assert await agents.publications.get("c_aurora", 9) is None
+        # Duas publicações com o mesmo número: a segunda vira Conflict, não erro do banco.
+        with pytest.raises(Conflict) as twice:
+            await agents.publications.add(replace(one, version=2))
+        assert twice.value.code == "publish_conflict"
 
 
 async def test_atendimento_completo_sem_texto_nos_registros(

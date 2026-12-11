@@ -15,6 +15,8 @@ from .schemas import (
     SuggestIn,
     SuggestOut,
     TestReplyOut,
+    VersionOut,
+    VersionSummaryOut,
 )
 
 router = APIRouter(prefix="/agents", tags=["agents"])
@@ -41,6 +43,40 @@ async def save_specialist(
     specialist_id: str, body: SpecialistDraftIn, actor: ActorDep, container: ContainerDep
 ) -> SpecialistOut:
     return SpecialistOut.of(await container.agents.save_specialist(actor, specialist_id, body.to_domain()))
+
+
+@router.delete("/specialists/{specialist_id}")
+async def remove_specialist(specialist_id: str, actor: ActorDep, container: ContainerDep) -> AgentsConfigOut:
+    """Exclui o assistente: na hora, se nunca foi ao ar; senão, na próxima publicação (decisão 0022)."""
+    return AgentsConfigOut.of(await container.agents.remove_specialist(actor, specialist_id))
+
+
+@router.post("/specialists/{specialist_id}/keep")
+async def keep_specialist(specialist_id: str, actor: ActorDep, container: ContainerDep) -> AgentsConfigOut:
+    """Desfaz a remoção pendente."""
+    return AgentsConfigOut.of(await container.agents.keep_specialist(actor, specialist_id))
+
+
+@router.post("/discard")
+async def discard_changes(actor: ActorDep, container: ContainerDep) -> AgentsConfigOut:
+    """Descarta o rascunho: tudo volta a ser o que está no ar."""
+    return AgentsConfigOut.of(await container.agents.discard_changes(actor))
+
+
+@router.get("/versions")
+async def list_versions(actor: ActorDep, container: ContainerDep) -> list[VersionSummaryOut]:
+    return [VersionSummaryOut.of(v) for v in await container.agents.versions(actor)]
+
+
+@router.get("/versions/{version}")
+async def get_version(version: int, actor: ActorDep, container: ContainerDep) -> VersionOut:
+    return VersionOut.of(await container.agents.version(actor, version))
+
+
+@router.post("/versions/{version}/restore")
+async def restore_version(version: int, actor: ActorDep, container: ContainerDep) -> AgentsConfigOut:
+    """Carrega a versão no rascunho; vai para o atendimento só quando alguém colocar no ar."""
+    return AgentsConfigOut.of(await container.agents.restore_version(actor, version))
 
 
 @router.post("/publish")

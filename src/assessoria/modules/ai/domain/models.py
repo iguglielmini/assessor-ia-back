@@ -174,3 +174,5 @@ class LlmUsage:
     cache_savings_brl: Decimal = Decimal(0)
     #: Duração do áudio transcrito (etapa Áudio), quando conhecida. Zero nas outras etapas.
     audio_seconds: int = 0
+    #: Molde de prompt que montou o pedido (`nome@versão`). None em embeddings e áudio, que não têm.
+    prompt: str | None = None

@@ -130,7 +130,7 @@ Regras:
 6. **A recepção recebe estado, resumo e últimas mensagens**, para entender continuações como "e no azul?".
 7. **Cliente que volta**, reconhecido pelo índice cego do identificador do canal, recebe o estado e o resumo da última conversa, dentro do prazo de retenção da empresa.
 8. **Ao passar para a equipe, o estado (incluindo o carrinho) vai junto**, para a pessoa não perguntar tudo de novo.
-9. **Mudou prompt, modelo, teto ou compactação: rodar `make eval`** antes de considerar pronto (casos obrigatórios no `docs/ARCHITECTURE.md`).
+9. **Mudou prompt, modelo, teto ou compactação: rodar `make eval`** antes de considerar pronto (casos obrigatórios no `docs/ARCHITECTURE.md`). Mudou o texto de um prompt: rodar também `make prompts-lock` e commitar o `prompts.lock` junto (decisão 0022); nunca edite o arquivo à mão.
 
 ## Comandos
 
@@ -147,6 +147,7 @@ make test           # pytest com cobertura (falha abaixo de 90%)
 make test-unit      # só os unitários, mínimo de 90%: o portão do PR
 make check          # lint, mypy estrito e todos os testes (o que o CI roda)
 make eval           # memória da conversa e intenções pelo atendimento inteiro; falha se algum caso piorar (job próprio no CI)
+make prompts-lock   # atualiza o prompts.lock depois de mudar um molde de prompt de propósito
 make audit          # vulnerabilidades nas dependências do uv.lock (pip-audit, o mesmo do job `dependencias`)
 make fuzz           # Schemathesis contra uma API descartável (porta 8001), autenticado; falha em qualquer 500 (fora do CI)
 ```

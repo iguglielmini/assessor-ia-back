@@ -63,6 +63,9 @@ class LlmRequest:
     #: Agrupa no provedor os pedidos que começam igual (OpenAI: `prompt_cache_key`). Quem preenche é o
     #: gateway, com um hash de empresa, etapa e assistente: nunca dado pessoal nem texto da conversa.
     cache_key: str = ""
+    #: Qual molde de prompt montou o pedido, como `nome@versão` (`shared.domain.prompts`). Vai para o
+    #: `llm_usage` e a telemetria, nunca para o modelo.
+    prompt: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +91,8 @@ class CallContext:
     conversation_id: str | None = None
     run_id: str | None = None
     agent_id: str | None = None
+    #: Molde de prompt da chamada (`nome@versão`). O gateway copia de `LlmRequest.prompt`.
+    prompt: str = ""
 
 
 @dataclass(frozen=True, slots=True)

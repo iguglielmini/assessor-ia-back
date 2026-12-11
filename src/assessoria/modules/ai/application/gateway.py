@@ -88,6 +88,8 @@ class ModelGateway:
         self._timeout = timeout_seconds
 
     async def generate(self, ctx: CallContext, request: LlmRequest) -> LlmResult:
+        if request.prompt and not ctx.prompt:
+            ctx = replace(ctx, prompt=request.prompt)
         if (request.cache_system or request.cache_messages) and not request.cache_key:
             request = replace(request, cache_key=cache_key(ctx))
 
@@ -215,6 +217,7 @@ class ModelGateway:
             cache_write_tokens=cache_write,
             cache_savings_brl=savings,
             audio_seconds=seconds,
+            prompt=ctx.prompt or None,
         )
         async with self._uow() as uow:
             await uow.usage.add(usage)

@@ -47,8 +47,17 @@ from assessoria.shared.domain.llm import (
     Stage,
 )
 from assessoria.shared.domain.memory import NO_UPDATE, ConversationState, Product, StateUpdate, Topic
+from assessoria.shared.domain.prompts import PROMPTS
 
-from ..domain.models import Fallback, HandoffKind, IntentScore, Outcome
+from ..domain.models import (
+    Fallback,
+    HandoffKind,
+    HandoffRules,
+    IntentScore,
+    Outcome,
+    RouterConfig,
+    SpecialistDraft,
+)
 from .ports import KnowledgeSearch, Part, Reference, RunContext, RunResult, Source, Team, TeamMember, Turn
 
 RECEPTION = "Recepção"
@@ -302,14 +311,17 @@ def search_query_request(team: Team, turn: Turn) -> LlmRequest:
         "required": ["query"],
         "additionalProperties": False,
     }
-    return LlmRequest(
-        system,
-        _messages(turn),
-        schema=schema,
-        max_tokens=SEARCH_QUERY_MAX_TOKENS,
-        effort=Effort.LOW,
-        cache_system=len(system),
-        cache_messages=len(turn.history),
+    return PROMPTS.stamp(
+        "busca",
+        LlmRequest(
+            system,
+            _messages(turn),
+            schema=schema,
+            max_tokens=SEARCH_QUERY_MAX_TOKENS,
+            effort=Effort.LOW,
+            cache_system=len(system),
+            cache_messages=len(turn.history),
+        ),
     )
 
 
@@ -411,14 +423,17 @@ def router_request(
     # Cache em qualquer provedor: a parte fixa (assistentes, regras de encaminhamento, instruções) no
     # `system`; histórico; o estado e a dica das bases na mensagem de contexto; a mensagem nova por último.
     messages = _messages(turn, context)
-    return LlmRequest(
-        system,
-        messages,
-        schema=schema,
-        max_tokens=ROUTER_MAX_TOKENS,
-        effort=Effort.LOW,
-        cache_system=len(system),
-        cache_messages=len(turn.history),
+    return PROMPTS.stamp(
+        "recepcao",
+        LlmRequest(
+            system,
+            messages,
+            schema=schema,
+            max_tokens=ROUTER_MAX_TOKENS,
+            effort=Effort.LOW,
+            cache_system=len(system),
+            cache_messages=len(turn.history),
+        ),
     )
 
 
@@ -538,14 +553,17 @@ def specialist_request(
     }
     system = fixed
     messages = _messages(turn, knowledge)
-    return LlmRequest(
-        system,
-        messages,
-        schema=schema,
-        max_tokens=SPECIALIST_MAX_TOKENS,
-        effort=Effort.MEDIUM,
-        cache_system=len(system),
-        cache_messages=len(turn.history),
+    return PROMPTS.stamp(
+        "assistente",
+        LlmRequest(
+            system,
+            messages,
+            schema=schema,
+            max_tokens=SPECIALIST_MAX_TOKENS,
+            effort=Effort.MEDIUM,
+            cache_system=len(system),
+            cache_messages=len(turn.history),
+        ),
     )
 
 
@@ -591,14 +609,17 @@ def compose_request(team: Team, turn: Turn, answers: Sequence[Answer]) -> LlmReq
     system = fixed
     context = "Levantamentos dos assistentes:\n\n" + "\n\n".join(blocks)
     messages = _messages(turn, context)
-    return LlmRequest(
-        system,
-        messages,
-        schema=schema,
-        max_tokens=COMPOSE_MAX_TOKENS,
-        effort=Effort.MEDIUM,
-        cache_system=len(system),
-        cache_messages=len(turn.history),
+    return PROMPTS.stamp(
+        "junta",
+        LlmRequest(
+            system,
+            messages,
+            schema=schema,
+            max_tokens=COMPOSE_MAX_TOKENS,
+            effort=Effort.MEDIUM,
+            cache_system=len(system),
+            cache_messages=len(turn.history),
+        ),
     )
 
 
@@ -652,14 +673,17 @@ def review_request(team: Team, turn: Turn, answer: Answer) -> LlmRequest:
         "additionalProperties": False,
     }
     system = fixed
-    return LlmRequest(
-        system,
-        messages,
-        schema=schema,
-        max_tokens=REVIEW_MAX_TOKENS,
-        effort=Effort.LOW,
-        cache_system=len(system),
-        cache_messages=len(turn.history),
+    return PROMPTS.stamp(
+        "revisao",
+        LlmRequest(
+            system,
+            messages,
+            schema=schema,
+            max_tokens=REVIEW_MAX_TOKENS,
+            effort=Effort.LOW,
+            cache_system=len(system),
+            cache_messages=len(turn.history),
+        ),
     )
 
 
@@ -943,3 +967,48 @@ def _decide(
             tuple(parts), route.intents, Outcome.HANDOFF, handoff[0], handoff[1], steps, error=review_error
         )
     return RunResult(tuple(parts), route.intents, Outcome.ANSWERED, None, None, steps, error=review_error)
+
+
+# ---------- moldes versionados (decisão 0022) ----------
+# Dados fixos e inventados, só para calcular a versão de cada molde: como não mudam, a versão só muda
+# quando muda o texto do código. Cobrem os ramos com mais texto (regras de encaminhamento, estado da
+# conversa, mais de um assunto, trechos citados).
+
+_CANON_ROUTER = RouterConfig(
+    guidelines="Regras de conduta de exemplo.",
+    fallback=Fallback.ASK,
+    confidence_threshold=0.6,
+    max_intents_per_message=2,
+    handoff_rules=HandoffRules(
+        no_answer=True, customer_asks=True, misunderstandings=2, tool_failure=True, always_human=("Regra",)
+    ),
+)
+_CANON_MEMBERS = tuple(
+    TeamMember(
+        f"a{n}", SpecialistDraft(f"Assistente {n}", "Atende um assunto.", ("Exemplo",), "Instrução.", (), True, True)
+    )
+    for n in (1, 2)
+)
+_CANON_TEAM = Team(_CANON_ROUTER, _CANON_MEMBERS, 1)
+_CANON_STATE = ConversationState(product=Product("produto", (("cor", "azul"),)), summary="Resumo.")
+_CANON_TURN = Turn((), "Mensagem.", _CANON_STATE)
+_CANON_REFERENCE = Reference("d1", "Documento", "Base", "Trecho.")
+_CANON_ANSWER = Answer(_CANON_MEMBERS[0], "Resposta.", True, False, passages=(_CANON_REFERENCE,))
+
+PROMPTS.register("busca", lambda: search_query_request(_CANON_TEAM, _CANON_TURN))
+PROMPTS.register("recepcao", lambda: router_request(_CANON_TEAM, _CANON_TURN, {"a1": _CANON_REFERENCE}, "consulta"))
+PROMPTS.register(
+    "assistente",
+    lambda: (
+        specialist_request(_CANON_TEAM, _CANON_MEMBERS[0], _CANON_TURN, (), (_CANON_REFERENCE,)),
+        specialist_request(_CANON_TEAM, _CANON_MEMBERS[0], _CANON_TURN, ("Outro",), (_CANON_REFERENCE,)),
+    ),
+)
+PROMPTS.register("junta", lambda: compose_request(_CANON_TEAM, _CANON_TURN, (_CANON_ANSWER,)))
+PROMPTS.register(
+    "revisao",
+    lambda: (
+        review_request(_CANON_TEAM, _CANON_TURN, _CANON_ANSWER),
+        review_request(_CANON_TEAM, _CANON_TURN, replace(_CANON_ANSWER, passages=())),
+    ),
+)

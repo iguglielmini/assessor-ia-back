@@ -131,3 +131,15 @@ async def test_saudacao_nao_paga_a_busca(chat: EvalChat) -> None:
     que não muda a resposta."""
     turn = await (await chat.customer()).say("Bom dia!")
     assert _stages(turn) == ["recepção"], f"saudação chamou: {_stages(turn)}"
+
+
+# ---------- versão dos moldes (decisão 0022) ----------
+
+
+async def test_toda_chamada_sai_marcada_com_o_molde(chat: EvalChat) -> None:
+    """Cada pedido ao modelo leva `nome@versão` do molde, para o `llm_usage` ligar a resposta ao código."""
+    turn = await (await chat.customer()).say("Quanto custa o tênis? E quero trocar o tamanho do outro")
+    marks = [request.prompt for request in turn.requests]
+    assert all(mark and "@" in mark for mark in marks), marks
+    names = {mark.split("@")[0] for mark in marks}
+    assert names == {"busca", "recepcao", "assistente", "junta", "revisao"}
