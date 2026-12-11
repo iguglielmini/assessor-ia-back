@@ -2,8 +2,7 @@
 
 Levantado em 11/12/2026, a partir do código (`modules/agents` no backend e `src/features/agents` no
 front). A primeira parte descreve o fluxo que já existia; a segunda, as lacunas e o desenho, que está
-**implementado no backend** (decisão 0022). Falta a tela no front: quando ela entrar, este documento
-passa a descrever só o fluxo novo.
+**implementado no backend e no front** (decisão 0022).
 
 ## Hoje
 
@@ -68,7 +67,7 @@ A configuração é texto da empresa (não dado de cliente) e fica em JSON comum
 - O atendimento real usa **só a última publicação**, e dentro dela só os assistentes ativos. Sem nenhuma publicação, a conversa vai para a equipe ("Nenhum agente no ar").
 - O simulador roda o mesmo grafo do atendimento, no rascunho ou no que está no ar.
 
-## Lacunas e o desenho (backend pronto, tela pendente)
+## Lacunas e o desenho (implementado)
 
 | Ação | Rota |
 |---|---|
@@ -79,14 +78,18 @@ A configuração é texto da empresa (não dado de cliente) e fica em JSON comum
 | Uma versão inteira | `GET /agents/versions/{n}` |
 | Restaurar no rascunho | `POST /agents/versions/{n}/restore` |
 
-Todas exigem `agents:manage`. O estado `removed` passa a aparecer nos assistentes marcados para sair;
-o front precisa aceitar esse valor antes de usar a exclusão.
+Todas exigem `agents:manage`. O estado `removed` aparece nos assistentes marcados para sair, e o
+front mostra o selo "Sai ao publicar".
+
+**Na tela:** "Excluir assistente" fica na tela do assistente (e "Manter assistente" no aviso de quem
+vai sair). "Descartar mudanças" e "Histórico" ficam na barra de publicação da tela de Agentes. O
+histórico fica em `/agentes/versoes`.
 
 ### 1. Excluir assistente
 
 Hoje só dá para desativar, e o assistente desativado fica na lista para sempre.
 
-**Proposta:** excluir marca o assistente como "será removido" no rascunho. Ele aparece riscado na tela,
+**Proposta:** excluir marca o assistente como "será removido" no rascunho. Ele aparece com o selo "Sai ao publicar",
 conta como mudança pendente e sai de fato na próxima publicação, como qualquer outra edição. Até lá, o
 atendimento segue com a versão no ar. As publicações antigas e o histórico das conversas continuam com
 o nome dele.
@@ -108,8 +111,8 @@ As fotos já são gravadas, mas não há rota na API nem tela.
 
 **Proposta:**
 - **Listar:** versão, quem publicou, quando e um resumo do que mudou em relação à anterior.
-- **Comparar:** duas versões lado a lado, bloco a bloco (Recepção, cada assistente, regras de
-  encaminhamento).
+- **Comparar:** ao abrir uma versão, cada bloco (Recepção e cada assistente) mostra se está igual,
+  diferente ou fora da versão que está no ar.
 - **Restaurar:** a versão escolhida é carregada **no rascunho**; a pessoa testa no simulador e coloca
   no ar normalmente, o que gera uma versão nova com o conteúdo antigo. O histórico nunca é reescrito.
   Assistente que existia na versão restaurada e foi excluído volta como assistente do rascunho.
