@@ -20,7 +20,7 @@ from assessoria.modules.agents.domain.models import AgentRun, IntentScore, Outco
 from assessoria.modules.ai.adapters.outbound.persistence.sqlalchemy import SqlAiUnitOfWork
 from assessoria.modules.ai.domain.models import LlmUsage, ProviderId
 from assessoria.modules.conversations.adapters.outbound.persistence.sqlalchemy import SqlConversationUnitOfWork
-from assessoria.modules.conversations.domain.models import Handoff, HandoffOrigin, HandoffReason
+from assessoria.modules.conversations.domain.models import Author, Handoff, HandoffOrigin, HandoffReason, Message
 from assessoria.modules.identity.adapters.outbound.persistence.sqlalchemy import SqlUnitOfWork
 from assessoria.modules.identity.adapters.outbound.security import Argon2PasswordHasher
 from assessoria.modules.knowledge.adapters.outbound.persistence.sqlalchemy import SqlKnowledgeUnitOfWork
@@ -148,6 +148,9 @@ async def test_leitor_do_painel(sessions: async_sessionmaker[AsyncSession]) -> N
     assert next(r for r in runs if r.conversation_id == "c_rafael").failed
 
     assert await reader.tokens_by_agent("c_aurora", START, END) == {"a_vendas": 1200}
+    assert (joao.outcome, joao.handoff, joao.agent_names) == ("answered", None, ("Vendas",))
+    # Custo só dos atendimentos de verdade; a chamada lu_1 não tem atendimento ligado.
+    assert await reader.cost_by_agent("c_aurora", START, END) == {}
     version, agents = await reader.published_agents("c_aurora")
     assert version == 1 and [a.id for a in agents] == ["a_vendas", "a_trocas"]
     assert await reader.published_agents("c_outra") == (0, [])
@@ -157,3 +160,55 @@ async def test_leitor_do_painel(sessions: async_sessionmaker[AsyncSession]) -> N
 
     [question] = await reader.unanswered("c_aurora", START, END)
     assert question.text.startswith("Já mandei o número três vezes")  # a última do cliente antes do transbordo
+
+
+async def test_raio_x_de_uma_conversa(sessions: async_sessionmaker[AsyncSession]) -> None:
+    def chats() -> SqlConversationUnitOfWork:
+        return SqlConversationUnitOfWork(sessions, CIPHER, INDEX)
+
+    async with chats() as uow:
+        await uow.messages.add(
+            Message("m_bot_r1", "c_joao", "c_aurora", Author.BOT, "Custa R$ 349,90.", NOW, run_id="r_1800")
+        )
+        await uow.commit()
+    async with SqlAgentsUnitOfWork(sessions) as agents:
+        await agents.runs.add(_run("c_joao", 1800, cited_documents=("d_precos",)))
+        await agents.runs.add(_run("c_joao", 700))  # sem mensagem ligada: fica de fora
+        await agents.commit()
+    async with SqlAiUnitOfWork(sessions, CIPHER) as ai:
+        for n, (stage, at) in enumerate(((Stage.SPECIALISTS, NOW), (Stage.ROUTER, NOW - timedelta(seconds=2)))):
+            await ai.usage.add(
+                LlmUsage(
+                    f"lu_r{n}",
+                    "c_aurora",
+                    stage,
+                    ProviderId.ANTHROPIC,
+                    "claude-haiku-5-5",
+                    500,
+                    100,
+                    400,
+                    False,
+                    Decimal("0.02"),
+                    "2026-12-01",
+                    Decimal("5.5"),
+                    at,
+                    run_id="r_1800",
+                    prompt="recepcao@abc123def456" if stage is Stage.ROUTER else None,
+                )
+            )
+        await ai.commit()
+
+    reader = SqlReportsReader(sessions, chats)
+    [run] = await reader.conversation_runs("c_aurora", "c_joao") or []
+    assert (run.id, run.latency_ms, run.cited_documents) == ("r_1800", 1800, ("d_precos",))
+    assert [(i.agent_id, i.selected) for i in run.intents] == [("a_vendas", True), ("a_trocas", False)]
+    # Na ordem em que aconteceram: a Recepção antes do assistente.
+    assert [(c.stage, c.prompt) for c in run.calls] == [("router", "recepcao@abc123def456"), ("specialists", None)]
+    assert run.calls[0].cost_brl == Decimal("0.02")
+    # As duas chamadas são do atendimento r_1800 (de verdade): a Recepção sem assistente.
+    assert await reader.cost_by_agent("c_aurora", START, END) == {None: Decimal("0.04")}
+    assert (await reader.documents(["d_precos"]))["d_precos"].base_id == "b_manual"
+
+    # Conversa sem resposta ligada; conversa de outra empresa.
+    assert await reader.conversation_runs("c_aurora", "c_rafael") == []
+    assert await reader.conversation_runs("c_outra", "c_joao") is None

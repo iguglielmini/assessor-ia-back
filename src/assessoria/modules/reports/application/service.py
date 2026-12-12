@@ -14,17 +14,18 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from enum import StrEnum
 from statistics import median
 from zoneinfo import ZoneInfo
 
 from assessoria.modules.identity.domain.models import Actor
-from assessoria.shared.domain.errors import Forbidden
+from assessoria.shared.domain.errors import Forbidden, NotFound
 from assessoria.shared.domain.permissions import Permission
 from assessoria.shared.domain.ports import Clock
 from assessoria.shared.domain.privacy import PiiRedactor
 
-from .ports import ConversationFact, HandoffFact, Question, ReportsReader, RunFact
+from .ports import CallFact, ConversationFact, HandoffFact, IntentFact, Question, ReportsReader, RunFact
 
 #: Mesma ordem dos motivos no front (`handoffReasonSchema`).
 REASONS = ("no_answer", "customer_requested", "complaint", "system_action", "negotiation", "rule", "other")
@@ -120,6 +121,95 @@ class Overview:
 
 
 @dataclass(frozen=True, slots=True)
+class CitedDocument:
+    id: str
+    #: None quando o documento foi apagado da base depois do atendimento.
+    title: str | None
+    base: str | None
+    base_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RunInsight:
+    """O raio-x de uma resposta do bot: por que foi assim, quanto custou e quanto demorou.
+    Só metadados (decisão 0023): nada do texto do cliente nem dos documentos."""
+
+    id: str
+    created_at: datetime
+    version: int | None
+    outcome: str
+    handoff: str | None
+    intents: tuple[IntentFact, ...]
+    latency_ms: int
+    error: str | None
+    documents: tuple[CitedDocument, ...]
+    calls: tuple[CallFact, ...]
+
+    @property
+    def cost_brl(self) -> Decimal:
+        return sum((c.cost_brl for c in self.calls), Decimal(0))
+
+    @property
+    def tokens(self) -> int:
+        return sum(c.input_tokens + c.output_tokens for c in self.calls)
+
+
+# ---------- qualidade por assistente, na tela de Agentes (fase 2 da observabilidade) ----------
+
+#: Abaixo disso a taxa de resolução de um assistente ainda não diz muita coisa; a tela avisa.
+MIN_RUNS = 10
+
+
+@dataclass(frozen=True, slots=True)
+class HandoffCount:
+    reason: str
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
+class AgentQuality:
+    id: str
+    name: str
+    #: Está ativo na versão no ar. False: saiu ou foi desativado, mas atendeu no período.
+    live: bool
+    runs: int
+    previous_runs: int
+    conversations: int
+    #: Respondeu sem passar para a equipe (inclui pedir um detalhe ao cliente), 0 a 1.
+    resolution_rate: float
+    previous_resolution_rate: float | None
+    handoffs: tuple[HandoffCount, ...]
+    p50_latency_ms: int
+    p95_latency_ms: int
+    failures: int
+    cost_brl: Decimal
+    cost_per_run: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class ReceptionQuality:
+    """O que a Recepção resolveu sozinha (sem chamar assistente) e o custo das etapas em comum."""
+
+    runs: int
+    greeted: int
+    handoffs: tuple[HandoffCount, ...]
+    #: Recepção, preparo da busca, junta e revisão de todos os atendimentos.
+    cost_brl: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class AgentsQuality:
+    period: Period
+    generated_at: datetime
+    version: int
+    runs: int
+    cost_brl: Decimal
+    agents: list[AgentQuality]
+    reception: ReceptionQuality
+    min_runs: int = MIN_RUNS
+
+
+@dataclass(frozen=True, slots=True)
 class Live:
     in_queue: int
     in_progress: int
@@ -168,6 +258,97 @@ class ReportsService:
             bot_active=sum(1 for c in open_ if c.mode == "bot"),
             longest_wait_sec=round(max(waits, default=0)),
             updated_at=now,
+        )
+
+    async def conversation_runs(self, actor: Actor, conversation_id: str) -> list[RunInsight]:
+        """Raio-x das respostas do bot numa conversa. Só para quem edita os agentes (`agents:manage`):
+        o atendente vê a conversa, não o funcionamento por dentro."""
+        if Permission.AGENTS_MANAGE not in actor.permissions:
+            raise Forbidden()
+        runs = await self._reader.conversation_runs(actor.company.id, conversation_id)
+        if runs is None:
+            raise NotFound("Conversa não encontrada.", code="conversation_not_found")
+        refs = await self._reader.documents(sorted({d for r in runs for d in r.cited_documents}))
+        return [
+            RunInsight(
+                id=r.id,
+                created_at=r.created_at,
+                version=r.version,
+                outcome=r.outcome,
+                handoff=r.handoff,
+                intents=r.intents,
+                latency_ms=r.latency_ms,
+                error=r.error,
+                documents=tuple(
+                    CitedDocument(d, refs[d].title, refs[d].base_name, refs[d].base_id)
+                    if d in refs
+                    else CitedDocument(d, None, None, None)
+                    for d in r.cited_documents
+                ),
+                calls=r.calls,
+            )
+            for r in runs
+        ]
+
+    async def agents_quality(self, actor: Actor, period: Period) -> AgentsQuality:
+        """Como cada assistente está indo no período, para quem edita os agentes (`agents:manage`)."""
+        if Permission.AGENTS_MANAGE not in actor.permissions:
+            raise Forbidden()
+        company = actor.company.id
+        now = self._clock.now()
+        window = _window(period, now, ZoneInfo(actor.company.timezone))
+        runs = await self._reader.runs(company, window.previous_start, window.end)
+        current = [r for r in runs if r.created_at >= window.start]
+        before = [r for r in runs if r.created_at < window.start]
+        costs = await self._reader.cost_by_agent(company, window.start, window.end)
+        version, published = await self._reader.published_agents(company)
+
+        names = {a.id: a.name for a in published}
+        for r in current:
+            for agent_id, name in zip(r.agents, r.agent_names, strict=False):
+                names.setdefault(agent_id, name)
+        live = {a.id for a in published}
+
+        agents = []
+        for agent_id, name in names.items():
+            mine = [r for r in current if agent_id in r.agents]
+            earlier = [r for r in before if agent_id in r.agents]
+            cost = costs.get(agent_id, Decimal(0))
+            latencies = [r.latency_ms for r in mine]
+            agents.append(
+                AgentQuality(
+                    id=agent_id,
+                    name=name,
+                    live=agent_id in live,
+                    runs=len(mine),
+                    previous_runs=len(earlier),
+                    conversations=len({r.conversation_id for r in mine if r.conversation_id}),
+                    resolution_rate=_resolved(mine),
+                    previous_resolution_rate=_resolved(earlier) if earlier else None,
+                    handoffs=_handoffs(mine),
+                    p50_latency_ms=percentile(latencies, 50),
+                    p95_latency_ms=percentile(latencies, 95),
+                    failures=sum(r.failed for r in mine),
+                    cost_brl=cost,
+                    cost_per_run=(cost / len(mine)).quantize(Decimal("0.000001")) if mine else Decimal(0),
+                )
+            )
+        # No ar primeiro, depois quem mais atendeu.
+        agents.sort(key=lambda a: (not a.live, -a.runs, a.name))
+        alone = [r for r in current if not r.agents]
+        return AgentsQuality(
+            period=period,
+            generated_at=now,
+            version=version,
+            runs=len(current),
+            cost_brl=sum(costs.values(), Decimal(0)),
+            agents=agents,
+            reception=ReceptionQuality(
+                runs=len(alone),
+                greeted=sum(1 for r in alone if r.outcome == "greeted"),
+                handoffs=_handoffs(alone),
+                cost_brl=costs.get(None, Decimal(0)),
+            ),
         )
 
     async def overview(self, actor: Actor, period: Period) -> Overview:
@@ -299,6 +480,18 @@ def _timeline(window: _Window, conversations: Sequence[ConversationFact]) -> lis
         handed = sum(1 for c in inside if c.handed_off)
         points.append(TimelinePoint(label, len(inside) - handed, handed))
     return points
+
+
+def _resolved(runs: Sequence[RunFact]) -> float:
+    """Parte dos atendimentos que não passaram para a equipe."""
+    if not runs:
+        return 0.0
+    return round(sum(1 for r in runs if r.outcome != "handoff") / len(runs), 4)
+
+
+def _handoffs(runs: Sequence[RunFact]) -> tuple[HandoffCount, ...]:
+    counts = Counter(r.handoff for r in runs if r.outcome == "handoff" and r.handoff)
+    return tuple(HandoffCount(reason, n) for reason, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
 def _resolution(conversations: Sequence[ConversationFact]) -> float:

@@ -167,6 +167,8 @@ class AgentReply:
     handoff_note: str | None = None
     #: O que o agente aprendeu para o estado (com marcadores: quem grava desfaz antes).
     state_update: StateUpdate = NO_UPDATE
+    #: O atendimento que produziu a resposta. None quando nenhum agente está no ar.
+    run_id: str | None = None
 
 
 class AgentRuntime(Protocol):

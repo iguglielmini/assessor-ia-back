@@ -363,7 +363,7 @@ class CustomerChatService:
     ) -> list[Message]:
         created: list[Message] = []
         text = restore(reply.text) if restore else reply.text
-        bot = new_message(conversation, Author.BOT, text, stamp.next(), agent_label=reply.label)
+        bot = new_message(conversation, Author.BOT, text, stamp.next(), agent_label=reply.label, run_id=reply.run_id)
         conversation = await _post(uow, conversation, bot, created)
         before = await uow.states.get(conversation.id)
         update = reply.state_update.map(restore) if restore else reply.state_update

@@ -91,6 +91,8 @@ class MessageOut(CamelModel):
     author_name: str | None
     agent_label: str | None
     media: MediaOut | None
+    #: Resposta do bot: o atendimento, para o raio-x (só um id, sem dado do cliente).
+    run_id: str | None = None
 
     @classmethod
     def of(cls, m: Message) -> MessageOut:
@@ -109,6 +111,7 @@ class MessageOut(CamelModel):
             )
             if m.media
             else None,
+            run_id=m.run_id,
         )
 
 

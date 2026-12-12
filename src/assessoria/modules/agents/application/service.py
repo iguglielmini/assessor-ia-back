@@ -112,6 +112,8 @@ class AgentAnswer:
     handoff_label: str | None
     #: O que a execução aprendeu para o estado da conversa (ainda redigido: quem grava desfaz os marcadores).
     memory: StateUpdate = NO_UPDATE
+    #: O atendimento gravado em `agent_runs`. None quando nenhum agente está no ar.
+    run_id: str | None = None
 
 
 class AgentsService:
@@ -347,7 +349,7 @@ class AgentsService:
         # O simulador não manda o aviso de privacidade: a Recepção se apresenta com ele, como no chat.
         if self._intro is not None:
             team = replace(team, introduction=await self._intro.introduction(company_id))
-        result, latency = await self._run(team, list(history), text, company_id, None, is_test=True)
+        result, latency, _ = await self._run(team, list(history), text, company_id, None, is_test=True)
         return TestReply(result, latency)
 
     async def answer(
@@ -364,13 +366,13 @@ class AgentsService:
         if publication is None:
             return AgentAnswer(NOTHING_PUBLISHED_TEXT, RECEPTION, HandoffKind.TOOL_FAILURE, "Nenhum agente no ar")
         team = _published_team(publication)
-        result, _ = await self._run(
+        result, _, run_id = await self._run(
             team, list(history), text, company_id, conversation_id, is_test=False, redact=False, state=state
         )
         named = [p.agent_name for p in result.parts]
         label = f"{' + '.join(dict.fromkeys(named)) or RECEPTION} v{publication.version}"
         reply = "\n\n".join(p.text for p in result.parts)
-        return AgentAnswer(reply, label, result.handoff, result.handoff_label, result.memory)
+        return AgentAnswer(reply, label, result.handoff, result.handoff_label, result.memory, run_id)
 
     async def _run(
         self,
@@ -383,7 +385,8 @@ class AgentsService:
         is_test: bool,
         redact: bool = True,
         state: ConversationState | None = None,
-    ) -> tuple[RunResult, int]:
+    ) -> tuple[RunResult, int, str]:
+        """Roda o grafo e grava o atendimento. Devolve o resultado, a demora e o id do atendimento."""
         turn = Turn(tuple(history), text, state)
         restore = None
         if redact:
@@ -434,7 +437,7 @@ class AgentsService:
                 )
             )
             await uow.commit()
-        return result, latency
+        return result, latency, run_id
 
 
 def _require(actor: Actor, permission: Permission) -> None:

@@ -37,4 +37,5 @@ class PublishedAgentsRuntime:
             handoff_reason=reason,
             handoff_note=answer.handoff_label,
             state_update=answer.memory,
+            run_id=answer.run_id,
         )

@@ -199,6 +199,8 @@ class Message:
     #: Mensagem que era um arquivo do cliente. Imagem, vídeo e documento: o texto é o marcador fixo
     #: (`MEDIA_MARKERS`). Áudio: o texto é a transcrição, ou um marcador de `AUDIO_MARKERS`.
     media: Media | None = None
+    #: Resposta do bot: o atendimento (`agent_runs.id`) que a produziu, para o raio-x (decisão 0023).
+    run_id: str | None = None
 
     @property
     def transcribed(self) -> bool:

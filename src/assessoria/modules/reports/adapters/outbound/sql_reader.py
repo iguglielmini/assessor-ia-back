@@ -8,23 +8,31 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime
+from decimal import Decimal
 
 from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from assessoria.modules.agents.adapters.outbound.persistence.tables import AgentPublicationRow, AgentRunRow
 from assessoria.modules.ai.adapters.outbound.persistence.tables import LlmUsageRow
-from assessoria.modules.conversations.adapters.outbound.persistence.tables import ConversationRow, HandoffRow
+from assessoria.modules.conversations.adapters.outbound.persistence.tables import (
+    ConversationRow,
+    HandoffRow,
+    MessageRow,
+)
 from assessoria.modules.conversations.application.ports import ConversationUnitOfWorkFactory
 from assessoria.modules.conversations.domain.models import Author
 from assessoria.modules.knowledge.adapters.outbound.persistence.tables import DocumentRow, KnowledgeBaseRow
 from assessoria.modules.reports.application.ports import (
+    CallFact,
     ConversationFact,
     DocumentRef,
     HandoffFact,
+    IntentFact,
     OpenConversation,
     PublishedAgent,
     Question,
+    RunDetail,
     RunFact,
 )
 
@@ -92,6 +100,9 @@ class SqlReportsReader:
                     failed=r.error is not None,
                     agents=tuple(i["agentId"] for i in r.intents if i.get("selected")),
                     cited_documents=tuple(r.cited_documents or ()),
+                    outcome=r.outcome,
+                    handoff=r.handoff,
+                    agent_names=tuple(i["agentName"] for i in r.intents if i.get("selected")),
                 )
                 for r in rows
             ]
@@ -128,11 +139,94 @@ class SqlReportsReader:
             return {}
         async with self._sessions() as db:
             rows = await db.execute(
-                select(DocumentRow.id, DocumentRow.title, KnowledgeBaseRow.name)
+                select(DocumentRow.id, DocumentRow.title, KnowledgeBaseRow.name, KnowledgeBaseRow.id)
                 .join(KnowledgeBaseRow, KnowledgeBaseRow.id == DocumentRow.base_id)
                 .where(DocumentRow.id.in_(list(ids)))
             )
-            return {i: DocumentRef(title, base) for i, title, base in rows.all()}
+            return {i: DocumentRef(title, base, base_id) for i, title, base, base_id in rows.all()}
+
+    async def cost_by_agent(self, company_id: str, start: datetime, end: datetime) -> dict[str | None, Decimal]:
+        async with self._sessions() as db:
+            rows = await db.execute(
+                select(LlmUsageRow.agent_id, func.sum(LlmUsageRow.cost_brl))
+                .join(AgentRunRow, AgentRunRow.id == LlmUsageRow.run_id)
+                .where(
+                    LlmUsageRow.company_id == company_id,
+                    AgentRunRow.is_test.is_(False),
+                    LlmUsageRow.created_at >= start,
+                    LlmUsageRow.created_at < end,
+                )
+                .group_by(LlmUsageRow.agent_id)
+            )
+            return {agent: Decimal(total or 0) for agent, total in rows.all()}
+
+    async def conversation_runs(self, company_id: str, conversation_id: str) -> Sequence[RunDetail] | None:
+        async with self._sessions() as db:
+            mine = await db.scalar(
+                select(ConversationRow.id).where(
+                    ConversationRow.id == conversation_id, ConversationRow.company_id == company_id
+                )
+            )
+            if mine is None:
+                return None
+            run_ids = list(
+                await db.scalars(
+                    select(MessageRow.run_id).where(
+                        MessageRow.conversation_id == conversation_id,
+                        MessageRow.company_id == company_id,
+                        MessageRow.run_id.is_not(None),
+                    )
+                )
+            )
+            if not run_ids:
+                return []
+            runs = await db.scalars(
+                select(AgentRunRow)
+                .where(AgentRunRow.company_id == company_id, AgentRunRow.id.in_(run_ids))
+                .order_by(AgentRunRow.created_at)
+            )
+            usage = await db.scalars(
+                select(LlmUsageRow)
+                .where(LlmUsageRow.company_id == company_id, LlmUsageRow.run_id.in_(run_ids))
+                .order_by(LlmUsageRow.created_at)
+            )
+            calls: dict[str, list[CallFact]] = {}
+            for u in usage:
+                calls.setdefault(u.run_id or "", []).append(
+                    CallFact(
+                        stage=u.stage,
+                        prompt=u.prompt,
+                        agent_id=u.agent_id,
+                        provider=u.provider,
+                        model_id=u.model_id,
+                        input_tokens=u.input_tokens,
+                        output_tokens=u.output_tokens,
+                        latency_ms=u.latency_ms,
+                        cost_brl=u.cost_brl,
+                        is_fallback=u.is_fallback,
+                        error=u.error,
+                        created_at=u.created_at,
+                    )
+                )
+            return [
+                RunDetail(
+                    id=r.id,
+                    created_at=r.created_at,
+                    version=r.version,
+                    outcome=r.outcome,
+                    handoff=r.handoff,
+                    intents=tuple(
+                        IntentFact(i["agentId"], i["agentName"], float(i["confidence"]), bool(i["selected"]))
+                        for i in r.intents
+                    ),
+                    steps=r.steps,
+                    latency_ms=r.latency_ms,
+                    error=r.error,
+                    cited_documents=tuple(r.cited_documents or ()),
+                    calls=tuple(calls.get(r.id, ())),
+                )
+                for r in runs
+            ]
 
     async def unanswered(self, company_id: str, start: datetime, end: datetime) -> Sequence[Question]:
         async with self._sessions() as db:

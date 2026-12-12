@@ -48,6 +48,7 @@ def new_message(
     author_name: str | None = None,
     agent_label: str | None = None,
     media: Media | None = None,
+    run_id: str | None = None,
 ) -> Message:
     return Message(
         id=new_id("m"),
@@ -60,4 +61,5 @@ def new_message(
         author_name=author_name,
         agent_label=agent_label,
         media=media,
+        run_id=run_id,
     )
