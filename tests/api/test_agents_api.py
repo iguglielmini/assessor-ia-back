@@ -297,3 +297,41 @@ async def test_regras_de_encaminhamento(client: httpx.AsyncClient, login: Login)
     twice = {**old_front, "alwaysHuman": ["Assunto de saúde", "assunto de SAÚDE"]}
     repeated = await client.put("/agents/router", json={**router, "handoffRules": twice})
     assert (repeated.status_code, repeated.json()["code"]) == (422, "invalid_router")
+
+
+async def test_excluir_descartar_historico_e_restaurar(client: httpx.AsyncClient, login: Login) -> None:
+    await login("marina")
+    removed = await client.delete("/agents/specialists/a_vendas")
+    assert removed.status_code == 200
+    vendas = next(s for s in removed.json()["specialists"] if s["id"] == "a_vendas")
+    assert vendas["state"] == "removed"
+    assert (await client.post("/agents/specialists/a_vendas/keep")).status_code == 200
+
+    discarded = (await client.post("/agents/discard")).json()
+    assert discarded["pendingChanges"] == 0 and all(s["state"] == "published" for s in discarded["specialists"])
+
+    await client.post("/agents/publish")
+    history = (await client.get("/agents/versions")).json()
+    assert [v["version"] for v in history] == [2, 1]
+    assert set(history[0]) == {"version", "publishedAt", "publishedBy", "changes", "current"}
+    assert set(history[0]["changes"]) == {"added", "changed", "removed", "routerChanged"}
+
+    one = (await client.get("/agents/versions/1")).json()
+    assert one["version"] == 1 and {s["id"] for s in one["specialists"]} == {"a_vendas", "a_trocas"}
+    assert "state" not in one["router"]
+    assert (await client.get("/agents/versions/99")).json()["code"] == "version_not_found"
+
+    restored = await client.post("/agents/versions/1/restore")
+    assert restored.status_code == 200 and set(restored.json()) == CONFIG
+    assert (await client.delete("/agents/specialists/a_nada")).status_code == 404
+
+
+async def test_funcionario_nao_mexe_nas_versoes(client: httpx.AsyncClient, login: Login) -> None:
+    await login("carlos")
+    for call in (
+        client.delete("/agents/specialists/a_vendas"),
+        client.post("/agents/discard"),
+        client.get("/agents/versions"),
+        client.post("/agents/versions/1/restore"),
+    ):
+        assert (await call).status_code == 403

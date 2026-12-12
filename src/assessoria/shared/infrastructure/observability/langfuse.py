@@ -198,6 +198,7 @@ class LangfuseTelemetry:
         ctx = call.context
         return {
             "stage": ctx.stage.value,
+            "prompt": ctx.prompt or None,
             "provider": call.provider,
             "is_fallback": call.is_fallback,
             "agent_id": ctx.agent_id,

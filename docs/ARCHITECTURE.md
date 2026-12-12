@@ -292,6 +292,9 @@ bot é descartada. O rótulo da mensagem diz quem respondeu e em que versão (`V
 
 ## Agentes (fatia 2)
 
+O fluxo de criar, editar, colocar no ar e as versões, com fluxograma e as lacunas, está em
+[`docs/fluxos/agentes.md`](fluxos/agentes.md).
+
 Contratos: `src/features/agents/types.ts` e `src/lib/api/mock/agents.ts` do front.
 
 ```

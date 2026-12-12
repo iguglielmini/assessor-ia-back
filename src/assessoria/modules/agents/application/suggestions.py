@@ -23,6 +23,7 @@ from assessoria.shared.domain.llm import (
     Stage,
 )
 from assessoria.shared.domain.permissions import Permission
+from assessoria.shared.domain.prompts import PROMPTS
 
 from ..domain.models import MAX_EXAMPLE_LENGTH
 from .ports import KnowledgeDirectory, KnowledgeSearch
@@ -30,6 +31,40 @@ from .ports import KnowledgeDirectory, KnowledgeSearch
 SAMPLE_PASSAGES = 8
 PASSAGE_LENGTH = 1200
 EXAMPLES = 6
+
+
+def suggestion_request(name: str, excerpts: str) -> LlmRequest:
+    """O pedido da sugestão: assuntos e perguntas de exemplo, a partir dos trechos dos documentos."""
+    system = (
+        "Você ajuda uma empresa a configurar um assistente de atendimento. Pelos trechos dos documentos "
+        "abaixo, escreva:\n"
+        "- intent: em uma ou duas frases (até 280 caracteres), sobre o que esse assistente atende, citando "
+        "os assuntos concretos que os documentos cobrem;\n"
+        f"- examples: {EXAMPLES} perguntas variadas, curtas, do jeito que um cliente escreveria (sem "
+        "repetir o nome do assistente), que esses documentos respondem.\n"
+        "Escreva em português do Brasil, sem markdown.\n\n"
+        f"Nome do assistente: {name.strip() or '(sem nome ainda)'}\n\n"
+        f"Trechos dos documentos:\n{excerpts}"
+    )
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"intent": {"type": "string"}, "examples": {"type": "array", "items": {"type": "string"}}},
+        "required": ["intent", "examples"],
+        "additionalProperties": False,
+    }
+    return PROMPTS.stamp(
+        "sugestao",
+        LlmRequest(
+            system,
+            (LlmMessage("user", "Sugira os assuntos e as perguntas."),),
+            schema=schema,
+            max_tokens=2048,
+            effort=Effort.LOW,
+        ),
+    )
+
+
+PROMPTS.register("sugestao", lambda: suggestion_request("Assistente", "[Documento (Base)]\nTrecho."))
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,30 +98,7 @@ class SuggestionService:
         excerpts = "\n\n".join(
             f"[{p.title} ({p.base_name})]\n{' '.join(p.text.split())[:PASSAGE_LENGTH]}" for p in passages
         )
-        system = (
-            "Você ajuda uma empresa a configurar um assistente de atendimento. Pelos trechos dos documentos "
-            "abaixo, escreva:\n"
-            "- intent: em uma ou duas frases (até 280 caracteres), sobre o que esse assistente atende, citando "
-            "os assuntos concretos que os documentos cobrem;\n"
-            f"- examples: {EXAMPLES} perguntas variadas, curtas, do jeito que um cliente escreveria (sem "
-            "repetir o nome do assistente), que esses documentos respondem.\n"
-            "Escreva em português do Brasil, sem markdown.\n\n"
-            f"Nome do assistente: {name.strip() or '(sem nome ainda)'}\n\n"
-            f"Trechos dos documentos:\n{excerpts}"
-        )
-        schema: dict[str, Any] = {
-            "type": "object",
-            "properties": {"intent": {"type": "string"}, "examples": {"type": "array", "items": {"type": "string"}}},
-            "required": ["intent", "examples"],
-            "additionalProperties": False,
-        }
-        request = LlmRequest(
-            system,
-            (LlmMessage("user", "Sugira os assuntos e as perguntas."),),
-            schema=schema,
-            max_tokens=2048,
-            effort=Effort.LOW,
-        )
+        request = suggestion_request(name, excerpts)
         try:
             result = await self._model.generate(CallContext(company_id, Stage.SPECIALISTS), request)
         except ModelUnavailable:

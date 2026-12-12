@@ -107,6 +107,14 @@ async def test_usa_o_modelo_da_etapa_e_registra_custo_sem_texto() -> None:
     # 100 tokens de entrada a US$ 0,10/M e 20 de saída a US$ 0,50/M, vezes a cotação.
     assert usage.cost_brl == Decimal("0.000110")
     assert "prazo" not in repr(usage) and "atende" not in repr(usage)
+    assert usage.prompt is None  # pedido sem molde marcado
+
+
+async def test_registra_o_molde_de_prompt_da_chamada() -> None:
+    env = Env(ProviderId.ANTHROPIC, ProviderId.OPENAI)
+    await env.gateway().generate(CTX, replace(REQUEST, prompt="recepcao@abc123"))
+    [usage] = env.store.usage
+    assert usage.prompt == "recepcao@abc123"
 
 
 async def test_cai_no_reserva_quando_o_principal_falha() -> None:

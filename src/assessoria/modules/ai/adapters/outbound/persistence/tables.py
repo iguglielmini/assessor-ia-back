@@ -79,6 +79,9 @@ class LlmUsageRow(Base):
     #: Parte de `input_tokens` lida do cache e gravada nele, e quanto o cache economizou (decisão 0016).
     cache_read_tokens: Mapped[int] = mapped_column(Integer, server_default="0")
     cache_write_tokens: Mapped[int] = mapped_column(Integer, server_default="0")
+    #: Molde de prompt (`nome@versão`, decisão 0022). A versão da configuração da empresa vem pelo
+    #: `run_id` (`agent_runs.version`).
+    prompt: Mapped[str | None] = mapped_column(String(48), nullable=True)
     cache_savings_brl: Mapped[Decimal] = mapped_column(Numeric(14, 6), server_default="0")
     #: Segundos de áudio transcritos (etapa Áudio, decisão 0018). Nunca o texto nem o áudio.
     audio_seconds: Mapped[int] = mapped_column(Integer, server_default="0")

@@ -7,8 +7,9 @@ from datetime import datetime
 from types import TracebackType
 from typing import Any, Self
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from assessoria.modules.agents.domain.models import (
@@ -21,6 +22,7 @@ from assessoria.modules.agents.domain.models import (
     Specialist,
     SpecialistDraft,
 )
+from assessoria.shared.domain.errors import Conflict
 
 from .tables import AgentPublicationRow, AgentRouterDraftRow, AgentRunRow, AgentSpecialistRow
 
@@ -130,6 +132,7 @@ class SqlSpecialistRepository:
                 draft=draft_to_json(specialist.draft),
                 created_at=specialist.updated_at,
                 updated_at=specialist.updated_at,
+                removed_at=specialist.removed_at,
             )
         )
         await self._db.flush()
@@ -138,12 +141,19 @@ class SqlSpecialistRepository:
         await self._db.execute(
             update(AgentSpecialistRow)
             .where(AgentSpecialistRow.id == specialist.id)
-            .values(draft=draft_to_json(specialist.draft), updated_at=specialist.updated_at)
+            .values(
+                draft=draft_to_json(specialist.draft),
+                updated_at=specialist.updated_at,
+                removed_at=specialist.removed_at,
+            )
         )
+
+    async def delete(self, specialist_id: str) -> None:
+        await self._db.execute(delete(AgentSpecialistRow).where(AgentSpecialistRow.id == specialist_id))
 
 
 def _specialist(row: AgentSpecialistRow) -> Specialist:
-    return Specialist(row.id, row.company_id, draft_from_json(row.draft), row.updated_at)
+    return Specialist(row.id, row.company_id, draft_from_json(row.draft), row.updated_at, row.removed_at)
 
 
 class SqlPublicationRepository:
@@ -157,19 +167,19 @@ class SqlPublicationRepository:
             .order_by(AgentPublicationRow.version.desc())
             .limit(1)
         )
-        if row is None:
-            return None
-        snapshot = row.snapshot
-        return Publication(
-            company_id=row.company_id,
-            version=row.version,
-            published_at=row.published_at,
-            published_by=row.published_by,
-            router=router_from_json(snapshot["router"]),
-            specialists=tuple(
-                PublishedSpecialist(s["id"], draft_from_json(s["draft"])) for s in snapshot["specialists"]
-            ),
+        return _publication(row) if row else None
+
+    async def get(self, company_id: str, version: int) -> Publication | None:
+        row = await self._db.get(AgentPublicationRow, (company_id, version))
+        return _publication(row) if row else None
+
+    async def list(self, company_id: str) -> Sequence[Publication]:
+        rows = await self._db.scalars(
+            select(AgentPublicationRow)
+            .where(AgentPublicationRow.company_id == company_id)
+            .order_by(AgentPublicationRow.version.desc())
         )
+        return [_publication(r) for r in rows]
 
     async def add(self, publication: Publication) -> None:
         self._db.add(
@@ -184,7 +194,26 @@ class SqlPublicationRepository:
                 },
             )
         )
-        await self._db.flush()
+        try:
+            await self._db.flush()
+        except IntegrityError:
+            # Mesma (empresa, versão): outra pessoa publicou entre a leitura da última versão e esta gravação.
+            raise Conflict(
+                "Outra pessoa colocou os agentes no ar agora há pouco. Recarregue a tela e confira antes de publicar.",
+                code="publish_conflict",
+            ) from None
+
+
+def _publication(row: AgentPublicationRow) -> Publication:
+    snapshot = row.snapshot
+    return Publication(
+        company_id=row.company_id,
+        version=row.version,
+        published_at=row.published_at,
+        published_by=row.published_by,
+        router=router_from_json(snapshot["router"]),
+        specialists=tuple(PublishedSpecialist(s["id"], draft_from_json(s["draft"])) for s in snapshot["specialists"]),
+    )
 
 
 class SqlRunRepository:

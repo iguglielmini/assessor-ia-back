@@ -7,11 +7,18 @@ from typing import Literal
 from pydantic import Field
 
 from assessoria.modules.agents.application.ports import TurnLine
-from assessoria.modules.agents.application.service import AgentsConfigView, SimulatorVersion, SpecialistView, TestReply
+from assessoria.modules.agents.application.service import (
+    AgentsConfigView,
+    SimulatorVersion,
+    SpecialistView,
+    TestReply,
+    VersionSummary,
+)
 from assessoria.modules.agents.domain.models import (
     Fallback,
     HandoffRules,
     Outcome,
+    Publication,
     PublishState,
     RouterConfig,
     SpecialistDraft,
@@ -143,6 +150,73 @@ class AgentsConfigOut(CamelModel):
             published_at=view.published_at,
             published_by=view.published_by,
             pending_changes=view.pending_changes,
+        )
+
+
+class VersionChangesOut(CamelModel):
+    added: list[str]
+    changed: list[str]
+    removed: list[str]
+    router_changed: bool
+
+
+class VersionSummaryOut(CamelModel):
+    """Uma linha do histórico de publicações (decisão 0022)."""
+
+    version: int
+    published_at: UtcDatetime
+    published_by: str
+    changes: VersionChangesOut
+    current: bool
+
+    @classmethod
+    def of(cls, summary: VersionSummary) -> VersionSummaryOut:
+        c = summary.changes
+        return cls(
+            version=summary.version,
+            published_at=summary.published_at,
+            published_by=summary.published_by,
+            changes=VersionChangesOut(
+                added=list(c.added), changed=list(c.changed), removed=list(c.removed), router_changed=c.router_changed
+            ),
+            current=summary.current,
+        )
+
+
+class PublishedSpecialistOut(SpecialistDraftIn):
+    id: str
+
+
+class VersionOut(CamelModel):
+    """Uma publicação inteira: a Recepção e os assistentes como estavam no ar naquela versão."""
+
+    version: int
+    published_at: UtcDatetime
+    published_by: str
+    router: RouterConfigIn
+    specialists: list[PublishedSpecialistOut]
+
+    @classmethod
+    def of(cls, publication: Publication) -> VersionOut:
+        router = RouterOut.of(publication.router, PublishState.PUBLISHED)
+        return cls(
+            version=publication.version,
+            published_at=publication.published_at,
+            published_by=publication.published_by,
+            router=RouterConfigIn.model_validate(router.model_dump(exclude={"state"})),
+            specialists=[
+                PublishedSpecialistOut(
+                    id=s.id,
+                    name=s.draft.name,
+                    intent=s.draft.intent,
+                    examples=list(s.draft.examples),
+                    instructions=s.draft.instructions,
+                    base_ids=list(s.draft.base_ids),
+                    can_handoff=s.draft.can_handoff,
+                    active=s.draft.active,
+                )
+                for s in publication.specialists
+            ],
         )
 
 

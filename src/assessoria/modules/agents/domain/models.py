@@ -33,6 +33,8 @@ class PublishState(StrEnum):
     NEW = "new"
     CHANGED = "changed"
     PUBLISHED = "published"
+    #: Marcado para remoção: some do atendimento na próxima publicação (decisão 0022).
+    REMOVED = "removed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +132,12 @@ class Specialist:
     company_id: str
     draft: SpecialistDraft
     updated_at: datetime
+    #: Marcado para remoção. Continua no ar até a próxima publicação, que o tira; antes disso, dá para desfazer.
+    removed_at: datetime | None = None
+
+    @property
+    def removed(self) -> bool:
+        return self.removed_at is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +159,28 @@ class Publication:
 
     def specialist(self, specialist_id: str) -> SpecialistDraft | None:
         return next((s.draft for s in self.specialists if s.id == specialist_id), None)
+
+
+@dataclass(frozen=True, slots=True)
+class VersionChanges:
+    """O que uma publicação mudou em relação à anterior, por nome de bloco."""
+
+    added: tuple[str, ...] = ()
+    changed: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+    router_changed: bool = False
+
+
+def changes_between(before: Publication | None, after: Publication) -> VersionChanges:
+    """Compara duas publicações bloco a bloco (Recepção e cada assistente, pelo id)."""
+    old = {s.id: s.draft for s in before.specialists} if before else {}
+    new = {s.id: s.draft for s in after.specialists}
+    return VersionChanges(
+        added=tuple(d.name for i, d in new.items() if i not in old),
+        changed=tuple(d.name for i, d in new.items() if i in old and old[i] != d),
+        removed=tuple(d.name for i, d in old.items() if i not in new),
+        router_changed=before is None or before.router != after.router,
+    )
 
 
 def state_of(draft: object, published: object | None) -> PublishState:

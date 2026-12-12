@@ -1,0 +1,9 @@
+# Versão de cada molde de prompt (texto fixo do código, igual para todas as empresas).
+# Gerado por `make prompts-lock`. Não edite à mão: mudou um molde, rode o comando e commite junto.
+assistente  931af9061991
+busca       e9c63084d58c
+junta       8458168738c9
+leitura     e515e2e9d97f
+recepcao    684c3e4fa181
+revisao     8b9183aee6b5
+sugestao    238819447c0d

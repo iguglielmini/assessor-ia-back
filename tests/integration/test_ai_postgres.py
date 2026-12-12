@@ -82,6 +82,7 @@ def _usage(i: int, at: datetime, cost: str, conversation_id: str | None = None) 
         created_at=at,
         conversation_id=conversation_id,
         region="global",
+        prompt=f"recepcao@{i:012d}",
     )
 
 
