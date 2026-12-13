@@ -245,11 +245,15 @@ FALLBACK_MIN_CALLS, FALLBACK_SHARE = 10, 0.3
 SLOW_MIN_RUNS, SLOW_P95_MS = 10, 15_000
 #: Encaminhamentos: a versão no ar resolve sozinha pelo menos tantos pontos a menos que a anterior.
 HANDOFFS_UP_PTS = 10.0
+#: Tentativas de prompt injection: quanto tempo o aviso fica na tela depois da última.
+INJECTION_WINDOW = timedelta(hours=24)
 #: Orçamento: aviso a partir desta parte do limite (ou se a previsão do mês passar do limite).
 BUDGET_WARN_SHARE = Decimal("0.8")
 
 
 class AlertCode(StrEnum):
+    #: Tentativas de manipular o bot barradas nas últimas 24 h (decisão 0025).
+    INJECTION = "injection"
     FAILURES = "failures"
     FALLBACK = "fallback"
     SLOW = "slow"
@@ -469,6 +473,10 @@ class ReportsService:
         hour = now.strftime("%Y-%m-%dT%H")
 
         if agents:
+            attempts, latest_attempt = await self._reader.blocked_attempts(company, now - INJECTION_WINDOW)
+            if attempts:
+                # O id muda a cada tentativa nova: quem dispensou o aviso é avisado de novo.
+                found.append(Alert(AlertCode.INJECTION, "warning", f"injection:{latest_attempt}", attempts))
             recent = await self._reader.recent_activity(company, now - ALERT_WINDOW)
             if recent.failures >= FAILURES_MIN and recent.failures / recent.runs >= FAILURES_SHARE:
                 found.append(Alert(AlertCode.FAILURES, "critical", f"failures:{hour}", recent.failures, recent.runs))

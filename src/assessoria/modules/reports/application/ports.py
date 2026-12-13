@@ -72,6 +72,10 @@ class VersionFact:
     handoff_reasons: dict[str, int]
 
 
+#: Motivos de transbordo da proteção contra prompt injection (`HandoffKind.INJECTION` e `LEAK`).
+BLOCKED_HANDOFFS = ("injection", "leak")
+
+
 @dataclass(frozen=True, slots=True)
 class RecentActivity:
     """Atendimentos de verdade e chamadas ao modelo de uma janela curta, para os avisos."""
@@ -176,6 +180,11 @@ class ReportsReader(Protocol):
         ...
 
     async def recent_activity(self, company_id: str, since: datetime) -> RecentActivity: ...
+
+    async def blocked_attempts(self, company_id: str, since: datetime) -> tuple[int, str | None]:
+        """Atendimentos barrados pela proteção contra prompt injection desde `since` (sem o simulador):
+        quantos e o id do mais recente."""
+        ...
 
     async def budget(self, company_id: str, month_start: datetime, recent_start: datetime) -> BudgetFact: ...
 

@@ -10,6 +10,7 @@ os marcadores na resposta. As execuções ficam em `agent_runs`, sem texto.
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -19,16 +20,19 @@ from enum import StrEnum
 from assessoria.modules.identity.domain.models import Actor
 from assessoria.shared.domain.errors import Conflict, Forbidden, InvalidInput, NotFound
 from assessoria.shared.domain.ids import new_id
+from assessoria.shared.domain.injection import detect, leaks, shingles
 from assessoria.shared.domain.memory import NO_UPDATE, ConversationState, StateUpdate
 from assessoria.shared.domain.permissions import Permission
 from assessoria.shared.domain.ports import Clock
 from assessoria.shared.domain.privacy import PiiRedactor
+from assessoria.shared.domain.prompts import PROMPTS
 from assessoria.shared.domain.telemetry import NoTelemetry, RunOutcome, RunStart, Telemetry
 
 from ..domain.models import (
     DEFAULT_ROUTER,
     AgentRun,
     HandoffKind,
+    Outcome,
     Publication,
     PublishedSpecialist,
     PublishState,
@@ -46,6 +50,7 @@ from .ports import (
     AssistantIntro,
     KnowledgeDirectory,
     Orchestrator,
+    Part,
     RunContext,
     RunResult,
     Team,
@@ -57,6 +62,25 @@ from .ports import (
 MAX_TEST_HISTORY = 40
 MAX_TEST_TEXT = 4000
 NOTHING_PUBLISHED_TEXT = "Vou chamar alguém da equipe para te ajudar. Já te respondem por aqui."
+#: O que o cliente recebe quando a mensagem dele ou a resposta do modelo é barrada (decisão 0025).
+#: Neutra de propósito: não acusa o cliente nem explica o que foi detectado.
+BLOCKED_TEXT = (
+    "Não consigo seguir com esse pedido por aqui. Vou chamar alguém da equipe para continuar o seu atendimento."
+)
+LEAK_LABEL = "Resposta barrada: ela repetia as instruções internas do assistente"
+#: Moldes cujo texto fixo não pode aparecer numa resposta ao cliente.
+_GUARDED_PROMPTS = ("recepcao", "assistente", "junta", "revisao", "busca")
+_INSTRUCTIONS: frozenset[tuple[str, ...]] | None = None
+
+log = logging.getLogger(__name__)
+
+
+def _instructions() -> frozenset[tuple[str, ...]]:
+    """As sequências de palavras das instruções fixas, calculadas uma vez."""
+    global _INSTRUCTIONS
+    if _INSTRUCTIONS is None:
+        _INSTRUCTIONS = shingles(PROMPTS.systems(*_GUARDED_PROMPTS))
+    return _INSTRUCTIONS
 
 
 class SimulatorVersion(StrEnum):
@@ -386,7 +410,14 @@ class AgentsService:
         redact: bool = True,
         state: ConversationState | None = None,
     ) -> tuple[RunResult, int, str]:
-        """Roda o grafo e grava o atendimento. Devolve o resultado, a demora e o id do atendimento."""
+        """Roda o grafo e grava o atendimento. Devolve o resultado, a demora e o id do atendimento.
+
+        Proteção contra prompt injection (decisão 0025): uma mensagem com tentativa de manipulação nem
+        chega ao modelo, e uma resposta que vaza as instruções não chega ao cliente. Nos dois casos o
+        atendimento é gravado como transbordo (`injection` ou `leak`), que é o registro do incidente.
+        """
+        # Mensagens antigas do cliente que já foram barradas não voltam ao modelo como contexto.
+        history = [line for line in history if line.role != "customer" or detect(line.text) is None]
         turn = Turn(tuple(history), text, state)
         restore = None
         if redact:
@@ -399,7 +430,15 @@ class AgentsService:
         started = time.perf_counter()
         try:
             ctx = RunContext(company_id, run_id, conversation_id, self._clock.now())
-            result = await self._orchestrator.run(team, turn, ctx)
+            attempt = detect(text)
+            if attempt is not None:
+                result = _blocked(HandoffKind.INJECTION, attempt.label)
+                log.warning("prompt injection bloqueado", extra={"company_id": company_id, "run_id": run_id})
+            else:
+                result = await self._orchestrator.run(team, turn, ctx)
+                if leaks("\n".join(p.text for p in result.parts), _instructions()):
+                    result = _blocked(HandoffKind.LEAK, LEAK_LABEL, result)
+                    log.warning("resposta com vazamento barrada", extra={"company_id": company_id, "run_id": run_id})
         except Exception:
             # Fecha a linha do tempo mesmo assim; o erro segue para quem chamou.
             span.end(RunOutcome("error", None, (), 0, round((time.perf_counter() - started) * 1000), "unexpected"))
@@ -438,6 +477,19 @@ class AgentsService:
             )
             await uow.commit()
         return result, latency, run_id
+
+
+def _blocked(kind: HandoffKind, label: str, original: RunResult | None = None) -> RunResult:
+    """Resultado no lugar do que foi barrado: resposta neutra e transbordo para a equipe. Do original
+    ficam só os assuntos e os passos (para o raio-x), nunca o texto nem o que ele aprenderia."""
+    return RunResult(
+        parts=(Part(None, RECEPTION, BLOCKED_TEXT),),
+        intents=original.intents if original else (),
+        outcome=Outcome.HANDOFF,
+        handoff=kind,
+        handoff_label=label,
+        steps=original.steps if original else 0,
+    )
 
 
 def _require(actor: Actor, permission: Permission) -> None:

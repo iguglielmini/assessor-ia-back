@@ -451,3 +451,27 @@ async def test_avisos_de_orcamento(
 async def test_avisos_so_para_quem_edita_ou_ve_o_uso(container: Container, store: MemoryStore) -> None:
     with pytest.raises(Forbidden):
         await container.reports.alerts(actor(store, "u_carlos"))
+
+
+async def test_aviso_de_tentativas_de_manipulacao(
+    container: Container, store: MemoryStore, clock: FixedClock, agents_store: AgentsStore
+) -> None:
+    blocked = {"outcome": Outcome.HANDOFF, "intents": ()}
+    agents_store.runs += [
+        run(clock, "c_joao", "-", 5, id="r_inj1", handoff=HandoffKind.INJECTION, **blocked),
+        run(clock, "c_joao", "-", 5, id="r_leak", handoff=HandoffKind.LEAK, created_at=clock.now(), **blocked),
+        # Fora das últimas 24 h e no simulador: não contam.
+        run(
+            clock,
+            "c_joao",
+            "-",
+            5,
+            id="r_old",
+            handoff=HandoffKind.INJECTION,
+            created_at=clock.now() - timedelta(days=2),
+            **blocked,
+        ),
+        run(clock, None, "-", 5, id="r_test", handoff=HandoffKind.INJECTION, is_test=True, **blocked),
+    ]
+    [alert] = await container.reports.alerts(actor(store))
+    assert (alert.code, alert.severity, alert.count, alert.id) == ("injection", "warning", 2, "injection:r_leak")

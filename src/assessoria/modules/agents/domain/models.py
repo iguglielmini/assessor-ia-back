@@ -223,6 +223,10 @@ class HandoffKind(StrEnum):
     RULES = "rules"
     #: Uma regra de encaminhamento da empresa bateu: a Recepção transfere sem chamar assistente.
     RULE_MATCH = "rule_match"
+    #: A mensagem do cliente tentou manipular o bot: nem chegou ao modelo (decisão 0025).
+    INJECTION = "injection"
+    #: A resposta do modelo vazava as instruções: foi barrada antes de chegar ao cliente (decisão 0025).
+    LEAK = "leak"
 
 
 @dataclass(frozen=True, slots=True)

@@ -27,6 +27,9 @@ class PublishedAgentsRuntime:
         elif answer.handoff is HandoffKind.RULE_MATCH:
             # Separado no Painel: a empresa vê quantas conversas as regras dela mandaram para a equipe.
             reason = HandoffReason.RULE
+        elif answer.handoff in (HandoffKind.INJECTION, HandoffKind.LEAK):
+            # A equipe vê na fila que houve tentativa de manipulação (decisão 0025).
+            reason = HandoffReason.SECURITY
         elif answer.handoff is HandoffKind.RULES:
             reason = HandoffReason.OTHER
         elif answer.handoff is not None:

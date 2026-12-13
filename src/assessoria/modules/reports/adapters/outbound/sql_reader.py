@@ -24,6 +24,7 @@ from assessoria.modules.conversations.application.ports import ConversationUnitO
 from assessoria.modules.conversations.domain.models import Author
 from assessoria.modules.knowledge.adapters.outbound.persistence.tables import DocumentRow, KnowledgeBaseRow
 from assessoria.modules.reports.application.ports import (
+    BLOCKED_HANDOFFS,
     BudgetFact,
     CallFact,
     ConversationFact,
@@ -186,6 +187,20 @@ class SqlReportsReader:
                 )
             ).one()
         return RecentActivity(runs, failures, int(p95 or 0), calls, fallbacks)
+
+    async def blocked_attempts(self, company_id: str, since: datetime) -> tuple[int, str | None]:
+        where = (
+            AgentRunRow.company_id == company_id,
+            AgentRunRow.is_test.is_(False),
+            AgentRunRow.created_at >= since,
+            AgentRunRow.handoff.in_(BLOCKED_HANDOFFS),
+        )
+        async with self._sessions() as db:
+            count = await db.scalar(select(func.count()).where(*where)) or 0
+            latest = await db.scalar(
+                select(AgentRunRow.id).where(*where).order_by(AgentRunRow.created_at.desc()).limit(1)
+            )
+        return count, latest
 
     async def budget(self, company_id: str, month_start: datetime, recent_start: datetime) -> BudgetFact:
         async with self._sessions() as db:

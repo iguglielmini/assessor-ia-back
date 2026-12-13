@@ -63,6 +63,7 @@ from assessoria.modules.knowledge.domain.models import (
     ProcessingStage,
 )
 from assessoria.modules.reports.application.ports import (
+    BLOCKED_HANDOFFS,
     BudgetFact,
     CallFact,
     ConversationFact,
@@ -1347,6 +1348,21 @@ class MemoryReportsReader:
             calls=len(calls),
             fallback_calls=sum(1 for u in calls if u.is_fallback),
         )
+
+    async def blocked_attempts(self, company_id: str, since: datetime) -> tuple[int, str | None]:
+        mine = sorted(
+            (
+                r
+                for r in self._agents.runs
+                if r.company_id == company_id
+                and not r.is_test
+                and r.created_at >= since
+                and r.handoff is not None
+                and r.handoff.value in BLOCKED_HANDOFFS
+            ),
+            key=lambda r: r.created_at,
+        )
+        return len(mine), mine[-1].id if mine else None
 
     async def budget(self, company_id: str, month_start: datetime, recent_start: datetime) -> BudgetFact:
         budget = self._ai.budgets.get(company_id)

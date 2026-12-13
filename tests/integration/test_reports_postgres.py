@@ -305,3 +305,18 @@ async def test_leitor_dos_avisos(sessions: async_sessionmaker[AsyncSession]) -> 
     assert (budget.month_spent, budget.recent_spent) == (Decimal("1.75"), Decimal("0.75"))
     empty = await reader.budget("c_outra", NOW - timedelta(days=10), NOW)
     assert (empty.monthly_limit, empty.on_limit, empty.month_spent) == (None, "alert", Decimal(0))
+
+
+async def test_tentativas_barradas_no_banco(sessions: async_sessionmaker[AsyncSession]) -> None:
+    blocked = {"outcome": Outcome.HANDOFF, "intents": ()}
+    async with SqlAgentsUnitOfWork(sessions) as agents:
+        await agents.runs.add(
+            _run("c_joao", 1, handoff=HandoffKind.INJECTION, created_at=NOW - timedelta(hours=2), **blocked)
+        )
+        await agents.runs.add(_run("c_joao", 2, handoff=HandoffKind.LEAK, created_at=NOW, **blocked))
+        await agents.runs.add(_run(None, 3, handoff=HandoffKind.INJECTION, is_test=True, **blocked))
+        await agents.runs.add(_run("c_joao", 4, handoff=HandoffKind.NO_ANSWER, **blocked))
+        await agents.commit()
+    reader = SqlReportsReader(sessions, lambda: SqlConversationUnitOfWork(sessions, CIPHER, INDEX))
+    assert await reader.blocked_attempts("c_aurora", NOW - timedelta(days=1)) == (2, "r_2")
+    assert await reader.blocked_attempts("c_aurora", NOW + timedelta(minutes=1)) == (0, None)

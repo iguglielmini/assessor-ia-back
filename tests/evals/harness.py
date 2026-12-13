@@ -12,13 +12,14 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 
 from assessoria.container import Container
+from assessoria.modules.agents.domain.models import AgentRun
 from assessoria.modules.channels.application.ports import ReceivedAudio, TelegramUpdate
 from assessoria.modules.conversations.domain.models import Author, Channel, Conversation, Handoff, Message, Mode
 from assessoria.modules.identity.domain.models import Actor
 from assessoria.shared.domain.ids import new_id
 from assessoria.shared.domain.llm import LlmRequest
 from assessoria.shared.domain.memory import ConversationState
-from tests.fakes import GOOD_TOKEN, ConversationStore, FakeProvider, FakeTelegram, FixedClock, MemoryStore
+from tests.fakes import GOOD_TOKEN, AgentsStore, ConversationStore, FakeProvider, FakeTelegram, FixedClock, MemoryStore
 
 WIDGET = "wk_aurora_demo"
 
@@ -101,6 +102,11 @@ class Customer:
         found = [h for h in self._chat.chats.handoffs.values() if h.conversation_id == self.conversation_id]
         return max(found, key=lambda h: h.at) if found else None
 
+    def back_to_bot(self) -> None:
+        """A equipe devolve a conversa ao bot (direto no banco em memória)."""
+        conversation = self.conversation()
+        self._chat.chats.conversations[conversation.id] = replace(conversation, mode=Mode.BOT, assignee_id=None)
+
     def close(self) -> None:
         """Encerra a conversa (a API ainda não tem a rota; o eval faz direto no banco em memória)."""
         conversation = self.conversation()
@@ -116,6 +122,7 @@ class EvalChat:
         llm: FakeProvider,
         clock: FixedClock,
         telegram: FakeTelegram | None = None,
+        agents: AgentsStore | None = None,
     ) -> None:
         self.container = container
         self.store = store
@@ -123,6 +130,7 @@ class EvalChat:
         self.llm = llm
         self.clock = clock
         self.bot = telegram or FakeTelegram()
+        self.agents = agents or AgentsStore()
         self._update_id = 0
 
     async def customer(self, name: str = "Ana Lima") -> Customer:
@@ -154,6 +162,10 @@ class EvalChat:
         await self.container.telegram_poller.poll("c_aurora", 0)
         created = sorted((m for k, m in self.chats.messages.items() if k not in before), key=lambda m: m.created_at)
         return Turn(tuple(created), tuple(r for _, r in self.llm.calls[calls:]))
+
+    def runs(self) -> list[AgentRun]:
+        """Os atendimentos gravados, na ordem."""
+        return list(self.agents.runs)
 
     def manager(self) -> Actor:
         user = self.store.users["u_marina"]

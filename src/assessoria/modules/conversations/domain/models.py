@@ -45,6 +45,9 @@ class HandoffReason(StrEnum):
     NEGOTIATION = "negotiation"
     #: Regra de encaminhamento da Recepção (`handoffRules.alwaysHuman`). Só o atendimento automático usa.
     RULE = "rule"
+    #: Tentativa de manipular o bot ou resposta barrada por vazar as instruções (decisão 0025). Só o
+    #: atendimento automático usa.
+    SECURITY = "security"
     OTHER = "other"
 
 
@@ -56,6 +59,7 @@ HANDOFF_REASON_LABELS: dict[HandoffReason, str] = {
     HandoffReason.SYSTEM_ACTION: "Precisa de ação no sistema",
     HandoffReason.NEGOTIATION: "Negociação ou exceção",
     HandoffReason.RULE: "Regra de encaminhamento",
+    HandoffReason.SECURITY: "Tentativa de manipulação",
     HandoffReason.OTHER: "Outro",
 }
 
