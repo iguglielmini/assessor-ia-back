@@ -14,7 +14,7 @@ from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from assessoria.modules.agents.adapters.outbound.persistence.tables import AgentPublicationRow, AgentRunRow
-from assessoria.modules.ai.adapters.outbound.persistence.tables import LlmUsageRow
+from assessoria.modules.ai.adapters.outbound.persistence.tables import AiBudgetRow, LlmUsageRow
 from assessoria.modules.conversations.adapters.outbound.persistence.tables import (
     ConversationRow,
     HandoffRow,
@@ -24,6 +24,7 @@ from assessoria.modules.conversations.application.ports import ConversationUnitO
 from assessoria.modules.conversations.domain.models import Author
 from assessoria.modules.knowledge.adapters.outbound.persistence.tables import DocumentRow, KnowledgeBaseRow
 from assessoria.modules.reports.application.ports import (
+    BudgetFact,
     CallFact,
     ConversationFact,
     DocumentRef,
@@ -32,8 +33,10 @@ from assessoria.modules.reports.application.ports import (
     OpenConversation,
     PublishedAgent,
     Question,
+    RecentActivity,
     RunDetail,
     RunFact,
+    VersionFact,
 )
 
 
@@ -159,6 +162,102 @@ class SqlReportsReader:
                 .group_by(LlmUsageRow.agent_id)
             )
             return {agent: Decimal(total or 0) for agent, total in rows.all()}
+
+    async def recent_activity(self, company_id: str, since: datetime) -> RecentActivity:
+        async with self._sessions() as db:
+            runs, failures, p95 = (
+                await db.execute(
+                    select(
+                        func.count(),
+                        func.count().filter(AgentRunRow.error.is_not(None)),
+                        func.percentile_disc(0.95).within_group(AgentRunRow.latency_ms),
+                    ).where(
+                        AgentRunRow.company_id == company_id,
+                        AgentRunRow.is_test.is_(False),
+                        AgentRunRow.created_at >= since,
+                    )
+                )
+            ).one()
+            calls, fallbacks = (
+                await db.execute(
+                    select(func.count(), func.count().filter(LlmUsageRow.is_fallback.is_(True))).where(
+                        LlmUsageRow.company_id == company_id, LlmUsageRow.created_at >= since
+                    )
+                )
+            ).one()
+        return RecentActivity(runs, failures, int(p95 or 0), calls, fallbacks)
+
+    async def budget(self, company_id: str, month_start: datetime, recent_start: datetime) -> BudgetFact:
+        async with self._sessions() as db:
+            row = await db.get(AiBudgetRow, company_id)
+            # Como a tela de IA: só chamadas que deram certo contam como gasto.
+            month, recent = (
+                await db.execute(
+                    select(
+                        func.coalesce(func.sum(LlmUsageRow.cost_brl), 0),
+                        func.coalesce(func.sum(LlmUsageRow.cost_brl).filter(LlmUsageRow.created_at >= recent_start), 0),
+                    ).where(
+                        LlmUsageRow.company_id == company_id,
+                        LlmUsageRow.error.is_(None),
+                        LlmUsageRow.created_at >= month_start,
+                    )
+                )
+            ).one()
+        return BudgetFact(
+            monthly_limit=row.monthly_limit if row else None,
+            on_limit=row.on_limit if row else "alert",
+            month_spent=Decimal(month),
+            recent_spent=Decimal(recent),
+        )
+
+    async def version_facts(self, company_id: str) -> Sequence[VersionFact]:
+        real = (
+            AgentRunRow.company_id == company_id,
+            AgentRunRow.is_test.is_(False),
+            AgentRunRow.version.is_not(None),
+        )
+        async with self._sessions() as db:
+            stats = await db.execute(
+                select(
+                    AgentRunRow.version,
+                    func.count(),
+                    func.count().filter(AgentRunRow.outcome == "handoff"),
+                    func.count().filter(AgentRunRow.error.is_not(None)),
+                    # percentile_disc = posto mais próximo, o mesmo cálculo de `percentile` no serviço.
+                    func.percentile_disc(0.5).within_group(AgentRunRow.latency_ms),
+                    func.percentile_disc(0.95).within_group(AgentRunRow.latency_ms),
+                )
+                .where(*real)
+                .group_by(AgentRunRow.version)
+            )
+            reasons = await db.execute(
+                select(AgentRunRow.version, AgentRunRow.handoff, func.count())
+                .where(*real, AgentRunRow.outcome == "handoff", AgentRunRow.handoff.is_not(None))
+                .group_by(AgentRunRow.version, AgentRunRow.handoff)
+            )
+            costs = await db.execute(
+                select(AgentRunRow.version, func.sum(LlmUsageRow.cost_brl))
+                .join(AgentRunRow, AgentRunRow.id == LlmUsageRow.run_id)
+                .where(*real, LlmUsageRow.company_id == company_id)
+                .group_by(AgentRunRow.version)
+            )
+            by_reason: dict[int, dict[str, int]] = {}
+            for version, reason, count in reasons.all():
+                by_reason.setdefault(int(version or 0), {})[str(reason)] = count
+            cost = {int(version or 0): Decimal(total or 0) for version, total in costs.all()}
+            return [
+                VersionFact(
+                    version=int(version or 0),
+                    runs=runs,
+                    handoffs=handoffs,
+                    failures=failures,
+                    p50_latency_ms=int(p50 or 0),
+                    p95_latency_ms=int(p95 or 0),
+                    cost_brl=cost.get(int(version or 0), Decimal(0)),
+                    handoff_reasons=by_reason.get(int(version or 0), {}),
+                )
+                for version, runs, handoffs, failures, p50, p95 in stats.all()
+            ]
 
     async def conversation_runs(self, company_id: str, conversation_id: str) -> Sequence[RunDetail] | None:
         async with self._sessions() as db:

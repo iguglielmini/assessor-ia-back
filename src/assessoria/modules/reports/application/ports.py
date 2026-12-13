@@ -57,6 +57,43 @@ class PublishedAgent:
 
 
 @dataclass(frozen=True, slots=True)
+class VersionFact:
+    """Números dos atendimentos de verdade de uma versão publicada (sem o simulador)."""
+
+    version: int
+    runs: int
+    #: Passou para a equipe.
+    handoffs: int
+    failures: int
+    p50_latency_ms: int
+    p95_latency_ms: int
+    cost_brl: Decimal
+    #: Motivo do transbordo → quantas vezes.
+    handoff_reasons: dict[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class RecentActivity:
+    """Atendimentos de verdade e chamadas ao modelo de uma janela curta, para os avisos."""
+
+    runs: int
+    failures: int
+    p95_latency_ms: int
+    calls: int
+    fallback_calls: int
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetFact:
+    #: None: a empresa não definiu limite.
+    monthly_limit: Decimal | None
+    on_limit: str
+    #: Gasto no mês até agora e nos últimos dias (para a previsão), como a tela de IA calcula.
+    month_spent: Decimal
+    recent_spent: Decimal
+
+
+@dataclass(frozen=True, slots=True)
 class DocumentRef:
     title: str
     base_name: str
@@ -136,6 +173,14 @@ class ReportsReader(Protocol):
     async def cost_by_agent(self, company_id: str, start: datetime, end: datetime) -> dict[str | None, Decimal]:
         """Custo em reais das chamadas dos atendimentos de verdade (sem o simulador), por assistente.
         A chave None junta o que não é de um assistente: Recepção, busca, junta e revisão."""
+        ...
+
+    async def recent_activity(self, company_id: str, since: datetime) -> RecentActivity: ...
+
+    async def budget(self, company_id: str, month_start: datetime, recent_start: datetime) -> BudgetFact: ...
+
+    async def version_facts(self, company_id: str) -> Sequence[VersionFact]:
+        """Números de cada versão publicada que já atendeu, somados no banco (o histórico pode ser grande)."""
         ...
 
     async def conversation_runs(self, company_id: str, conversation_id: str) -> Sequence[RunDetail] | None:

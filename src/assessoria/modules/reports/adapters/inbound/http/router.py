@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 from fastapi import APIRouter
 
 from assessoria.modules.identity.adapters.inbound.http.dependencies import ActorDep, ContainerDep
 from assessoria.modules.reports.application.service import (
     AgentsQuality,
+    Alert,
     HandoffCount,
     Live,
     Metric,
     Overview,
     Period,
     RunInsight,
+    VersionQuality,
 )
 from assessoria.shared.infrastructure.http.schemas import CamelModel, UtcDatetime
 
@@ -350,3 +354,89 @@ async def agents_quality(
 ) -> AgentsQualityOut:
     """Qualidade e custo de cada assistente no período (`agents:manage`)."""
     return AgentsQualityOut.of(await container.reports.agents_quality(actor, period))
+
+
+# ---------- números de cada versão, no histórico ----------
+
+
+class VersionQualityOut(CamelModel):
+    version: int
+    runs: int
+    resolution_rate: float
+    handoffs: list[HandoffCountOut]
+    p50_latency_ms: int
+    p95_latency_ms: int
+    failures: int
+    cost_brl: float
+    cost_per_run: float
+    enough: bool
+    resolution_change: float | None
+
+    @classmethod
+    def of(cls, v: VersionQuality) -> VersionQualityOut:
+        return cls(
+            version=v.version,
+            runs=v.runs,
+            resolution_rate=v.resolution_rate,
+            handoffs=_counts(v.handoffs),
+            p50_latency_ms=v.p50_latency_ms,
+            p95_latency_ms=v.p95_latency_ms,
+            failures=v.failures,
+            cost_brl=float(v.cost_brl),
+            cost_per_run=float(v.cost_per_run),
+            enough=v.enough,
+            resolution_change=v.resolution_change,
+        )
+
+
+@router.get("/versions")
+async def versions_quality(actor: ActorDep, container: ContainerDep) -> list[VersionQualityOut]:
+    """Como cada versão publicada se saiu no ar (`agents:manage`)."""
+    return [VersionQualityOut.of(v) for v in await container.reports.versions_quality(actor)]
+
+
+# ---------- avisos ----------
+
+
+def _money(value: Decimal | None) -> float | None:
+    return float(value) if value is not None else None
+
+
+class AlertOut(CamelModel):
+    code: str
+    severity: str
+    id: str
+    count: int | None
+    total: int | None
+    p95_latency_ms: int | None
+    version: int | None
+    previous_version: int | None
+    change_pts: float | None
+    spent_brl: float | None
+    limit_brl: float | None
+    projected_brl: float | None
+    on_limit: str | None
+
+    @classmethod
+    def of(cls, a: Alert) -> AlertOut:
+        return cls(
+            code=a.code,
+            severity=a.severity,
+            id=a.id,
+            count=a.count,
+            total=a.total,
+            p95_latency_ms=a.p95_latency_ms,
+            version=a.version,
+            previous_version=a.previous_version,
+            change_pts=a.change_pts,
+            spent_brl=_money(a.spent_brl),
+            limit_brl=_money(a.limit_brl),
+            projected_brl=_money(a.projected_brl),
+            on_limit=a.on_limit,
+        )
+
+
+@router.get("/alerts")
+async def alerts(actor: ActorDep, container: ContainerDep) -> list[AlertOut]:
+    """Avisos do momento (`agents:manage` vê os de funcionamento; `usage:view`, os de orçamento)."""
+    return [AlertOut.of(a) for a in await container.reports.alerts(actor)]

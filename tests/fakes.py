@@ -63,6 +63,7 @@ from assessoria.modules.knowledge.domain.models import (
     ProcessingStage,
 )
 from assessoria.modules.reports.application.ports import (
+    BudgetFact,
     CallFact,
     ConversationFact,
     DocumentRef,
@@ -71,9 +72,12 @@ from assessoria.modules.reports.application.ports import (
     OpenConversation,
     PublishedAgent,
     Question,
+    RecentActivity,
     RunDetail,
     RunFact,
+    VersionFact,
 )
+from assessoria.modules.reports.application.service import percentile
 from assessoria.shared.domain.errors import Conflict
 from assessoria.shared.domain.llm import (
     AudioClip,
@@ -1332,6 +1336,54 @@ class MemoryReportsReader:
             if u.company_id == company_id and u.run_id in real and start <= u.created_at < end:
                 totals[u.agent_id] = totals.get(u.agent_id, Decimal(0)) + u.cost_brl
         return totals
+
+    async def recent_activity(self, company_id: str, since: datetime) -> RecentActivity:
+        runs = [r for r in self._agents.runs if r.company_id == company_id and not r.is_test and r.created_at >= since]
+        calls = [u for u in self._ai.usage if u.company_id == company_id and u.created_at >= since]
+        return RecentActivity(
+            runs=len(runs),
+            failures=sum(1 for r in runs if r.error is not None),
+            p95_latency_ms=percentile([r.latency_ms for r in runs], 95),
+            calls=len(calls),
+            fallback_calls=sum(1 for u in calls if u.is_fallback),
+        )
+
+    async def budget(self, company_id: str, month_start: datetime, recent_start: datetime) -> BudgetFact:
+        budget = self._ai.budgets.get(company_id)
+        ok = [
+            u for u in self._ai.usage if u.company_id == company_id and u.error is None and u.created_at >= month_start
+        ]
+        return BudgetFact(
+            monthly_limit=budget.monthly_limit if budget else None,
+            on_limit=budget.on_limit.value if budget else "alert",
+            month_spent=sum((u.cost_brl for u in ok), Decimal(0)),
+            recent_spent=sum((u.cost_brl for u in ok if u.created_at >= recent_start), Decimal(0)),
+        )
+
+    async def version_facts(self, company_id: str) -> Sequence[VersionFact]:
+        runs = [r for r in self._agents.runs if r.company_id == company_id and not r.is_test and r.version]
+        facts = []
+        for version in sorted({r.version for r in runs if r.version}):
+            mine = [r for r in runs if r.version == version]
+            ids = {r.id for r in mine}
+            reasons: dict[str, int] = {}
+            for r in mine:
+                if r.outcome.value == "handoff" and r.handoff:
+                    reasons[r.handoff.value] = reasons.get(r.handoff.value, 0) + 1
+            latencies = [r.latency_ms for r in mine]
+            facts.append(
+                VersionFact(
+                    version=version,
+                    runs=len(mine),
+                    handoffs=sum(1 for r in mine if r.outcome.value == "handoff"),
+                    failures=sum(1 for r in mine if r.error is not None),
+                    p50_latency_ms=percentile(latencies, 50),
+                    p95_latency_ms=percentile(latencies, 95),
+                    cost_brl=sum((u.cost_brl for u in self._ai.usage if u.run_id in ids), Decimal(0)),
+                    handoff_reasons=reasons,
+                )
+            )
+        return facts
 
     async def conversation_runs(self, company_id: str, conversation_id: str) -> Sequence[RunDetail] | None:
         conversation = self._chats.conversations.get(conversation_id)

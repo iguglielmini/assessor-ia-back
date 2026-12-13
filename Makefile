@@ -1,4 +1,4 @@
-.PHONY: install dev db db-roles migrate seed seed-vazio tunnel tunnel-url observability observability-down test test-unit test-all eval audit lint format typecheck check fuzz
+.PHONY: install dev db db-roles migrate seed seed-vazio tunnel tunnel-url observability observability-down test test-unit test-all eval prompts-lock audit lint format typecheck check fuzz
 
 install:        ## Instala as dependências (inclusive as de desenvolvimento)
 	uv sync
@@ -45,6 +45,9 @@ test-all:       ## Inclui a integração com Postgres (precisa de TEST_DATABASE_
 
 eval:           ## Avaliação de memória da conversa e intenções (falha se algum caso que passava piorar)
 	uv run pytest tests/evals -rN
+
+prompts-lock:   ## Atualiza o prompts.lock depois de mudar um molde de prompt de propósito (decisão 0022)
+	uv run python -m assessoria.scripts.prompts_lock
 
 audit:          ## Vulnerabilidades conhecidas nas dependências do uv.lock (pip-audit, o mesmo do CI)
 	scripts/auditar_dependencias.sh

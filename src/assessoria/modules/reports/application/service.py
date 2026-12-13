@@ -209,6 +209,76 @@ class AgentsQuality:
     min_runs: int = MIN_RUNS
 
 
+#: Abaixo disso a comparação entre versões é ruído; a tela diz "ainda é cedo".
+MIN_VERSION_RUNS = 20
+
+
+@dataclass(frozen=True, slots=True)
+class VersionQuality:
+    """Como uma versão publicada se saiu enquanto esteve no ar."""
+
+    version: int
+    runs: int
+    resolution_rate: float
+    handoffs: tuple[HandoffCount, ...]
+    p50_latency_ms: int
+    p95_latency_ms: int
+    failures: int
+    cost_brl: Decimal
+    cost_per_run: Decimal
+    #: Tem atendimentos suficientes para comparar.
+    enough: bool
+    #: Pontos percentuais de resolução em relação à versão anterior que atendeu. None se uma das
+    #: duas não tem atendimentos suficientes.
+    resolution_change: float | None
+
+
+# ---------- avisos (fase 2 da observabilidade) ----------
+
+#: Janela dos avisos de "agora": falhas, modelo reserva e demora.
+ALERT_WINDOW = timedelta(hours=1)
+#: Falhas: pelo menos tantas e esta parte dos atendimentos da última hora.
+FAILURES_MIN, FAILURES_SHARE = 3, 0.2
+#: Modelo reserva: esta parte das chamadas da última hora, com um mínimo de chamadas.
+FALLBACK_MIN_CALLS, FALLBACK_SHARE = 10, 0.3
+#: Demora: os mais lentos (p95) da última hora acima disto, com um mínimo de atendimentos.
+SLOW_MIN_RUNS, SLOW_P95_MS = 10, 15_000
+#: Encaminhamentos: a versão no ar resolve sozinha pelo menos tantos pontos a menos que a anterior.
+HANDOFFS_UP_PTS = 10.0
+#: Orçamento: aviso a partir desta parte do limite (ou se a previsão do mês passar do limite).
+BUDGET_WARN_SHARE = Decimal("0.8")
+
+
+class AlertCode(StrEnum):
+    FAILURES = "failures"
+    FALLBACK = "fallback"
+    SLOW = "slow"
+    HANDOFFS_UP = "handoffs_up"
+    BUDGET_NEAR = "budget_near"
+    BUDGET_REACHED = "budget_reached"
+
+
+@dataclass(frozen=True, slots=True)
+class Alert:
+    """Algo fora do normal. Só números; o texto é da tela."""
+
+    code: AlertCode
+    #: "critical": precisa de ação já; "warning": vale olhar.
+    severity: str
+    #: Estável enquanto for o mesmo problema: a tela usa para lembrar que a pessoa dispensou o aviso.
+    id: str
+    count: int | None = None
+    total: int | None = None
+    p95_latency_ms: int | None = None
+    version: int | None = None
+    previous_version: int | None = None
+    change_pts: float | None = None
+    spent_brl: Decimal | None = None
+    limit_brl: Decimal | None = None
+    projected_brl: Decimal | None = None
+    on_limit: str | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class Live:
     in_queue: int
@@ -350,6 +420,127 @@ class ReportsService:
                 cost_brl=costs.get(None, Decimal(0)),
             ),
         )
+
+    async def versions_quality(self, actor: Actor) -> list[VersionQuality]:
+        """Números de cada versão publicada, da mais nova para a mais antiga (`agents:manage`).
+        Só as versões que já atenderam aparecem."""
+        if Permission.AGENTS_MANAGE not in actor.permissions:
+            raise Forbidden()
+        facts = sorted(await self._reader.version_facts(actor.company.id), key=lambda f: f.version)
+        result: list[VersionQuality] = []
+        previous: VersionQuality | None = None
+        for f in facts:
+            rate = round((f.runs - f.handoffs) / f.runs, 4) if f.runs else 0.0
+            enough = f.runs >= MIN_VERSION_RUNS
+            current = VersionQuality(
+                version=f.version,
+                runs=f.runs,
+                resolution_rate=rate,
+                handoffs=tuple(
+                    HandoffCount(reason, n)
+                    for reason, n in sorted(f.handoff_reasons.items(), key=lambda kv: (-kv[1], kv[0]))
+                ),
+                p50_latency_ms=f.p50_latency_ms,
+                p95_latency_ms=f.p95_latency_ms,
+                failures=f.failures,
+                cost_brl=f.cost_brl,
+                cost_per_run=(f.cost_brl / f.runs).quantize(Decimal("0.000001")) if f.runs else Decimal(0),
+                enough=enough,
+                resolution_change=(
+                    round((rate - previous.resolution_rate) * 100, 1)
+                    if enough and previous is not None and previous.enough
+                    else None
+                ),
+            )
+            result.append(current)
+            previous = current
+        return result[::-1]
+
+    async def alerts(self, actor: Actor) -> list[Alert]:
+        """Avisos do momento. Quem edita os agentes vê os de funcionamento; quem vê o uso de IA vê
+        os de orçamento. Os mais graves primeiro."""
+        agents = Permission.AGENTS_MANAGE in actor.permissions
+        usage = Permission.USAGE_VIEW in actor.permissions
+        if not (agents or usage):
+            raise Forbidden()
+        company = actor.company.id
+        now = self._clock.now()
+        found: list[Alert] = []
+        hour = now.strftime("%Y-%m-%dT%H")
+
+        if agents:
+            recent = await self._reader.recent_activity(company, now - ALERT_WINDOW)
+            if recent.failures >= FAILURES_MIN and recent.failures / recent.runs >= FAILURES_SHARE:
+                found.append(Alert(AlertCode.FAILURES, "critical", f"failures:{hour}", recent.failures, recent.runs))
+            if recent.calls >= FALLBACK_MIN_CALLS and recent.fallback_calls / recent.calls >= FALLBACK_SHARE:
+                found.append(
+                    Alert(AlertCode.FALLBACK, "warning", f"fallback:{hour}", recent.fallback_calls, recent.calls)
+                )
+            if recent.runs >= SLOW_MIN_RUNS and recent.p95_latency_ms >= SLOW_P95_MS:
+                found.append(
+                    Alert(
+                        AlertCode.SLOW,
+                        "warning",
+                        f"slow:{hour}",
+                        total=recent.runs,
+                        p95_latency_ms=recent.p95_latency_ms,
+                    )
+                )
+            versions = await self.versions_quality(actor)
+            latest, _ = await self._reader.published_agents(company)
+            if len(versions) >= 2 and versions[0].version == latest:
+                current, before = versions[0], versions[1]
+                change = current.resolution_change
+                if change is not None and change <= -HANDOFFS_UP_PTS:
+                    found.append(
+                        Alert(
+                            AlertCode.HANDOFFS_UP,
+                            "warning",
+                            f"handoffs_up:{current.version}",
+                            total=current.runs,
+                            version=current.version,
+                            previous_version=before.version,
+                            change_pts=change,
+                        )
+                    )
+
+        if usage:
+            found += await self._budget_alerts(actor, now)
+        return sorted(found, key=lambda a: a.severity != "critical")
+
+    async def _budget_alerts(self, actor: Actor, now: datetime) -> list[Alert]:
+        tz = ZoneInfo(actor.company.timezone)
+        today = now.astimezone(tz).date()
+        month_first = today.replace(day=1)
+
+        def at(day: date) -> datetime:
+            return datetime(day.year, day.month, day.day, tzinfo=tz)
+
+        recent_first = max(month_first, today - timedelta(days=6))
+        fact = await self._reader.budget(actor.company.id, at(month_first), at(recent_first))
+        if fact.monthly_limit is None or fact.monthly_limit <= 0:
+            return []
+        # A mesma previsão da tela de IA: o ritmo dos últimos dias até o fim do mês.
+        days_in_month = ((month_first + timedelta(days=32)).replace(day=1) - month_first).days
+        days_in_window = (today - recent_first).days + 1
+        projected = fact.month_spent + fact.recent_spent / days_in_window * (days_in_month - today.day)
+        if fact.month_spent >= fact.monthly_limit:
+            code, severity = AlertCode.BUDGET_REACHED, "critical"
+        elif fact.month_spent >= fact.monthly_limit * BUDGET_WARN_SHARE or projected > fact.monthly_limit:
+            code, severity = AlertCode.BUDGET_NEAR, "warning"
+        else:
+            return []
+        return [
+            Alert(
+                code,
+                severity,
+                f"{code}:{month_first:%Y-%m}",
+                spent_brl=fact.month_spent,
+                limit_brl=fact.monthly_limit,
+                projected_brl=projected.quantize(Decimal("0.01")),
+                on_limit=fact.on_limit,
+            )
+        ]
 
     async def overview(self, actor: Actor, period: Period) -> Overview:
         _require(actor)

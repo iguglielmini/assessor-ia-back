@@ -6,9 +6,9 @@ from decimal import Decimal
 
 import httpx
 
-from assessoria.modules.agents.domain.models import AgentRun, IntentScore, Outcome
+from assessoria.modules.agents.domain.models import AgentRun, HandoffKind, IntentScore, Outcome
 from assessoria.modules.ai.domain import catalog
-from assessoria.modules.ai.domain.models import LlmUsage, ProviderId
+from assessoria.modules.ai.domain.models import Budget, LlmUsage, OnLimit, ProviderId
 from assessoria.modules.conversations.domain.models import Author
 from assessoria.shared.domain.llm import Stage
 from tests.fakes import AgentsStore, AiStore, ConversationStore, FixedClock
@@ -212,3 +212,90 @@ async def test_qualidade_por_assistente_no_formato_do_front(client: httpx.AsyncC
     assert (await client.get("/reports/agents")).json()["period"] == "7d"
     await login("carlos")
     assert (await client.get("/reports/agents")).status_code == 403
+
+
+async def test_numeros_das_versoes_no_formato_do_front(
+    client: httpx.AsyncClient, login: Login, agents_store: AgentsStore, clock: FixedClock
+) -> None:
+    agents_store.runs.append(
+        AgentRun(
+            "r_v1",
+            "c_aurora",
+            "c_joao",
+            1,
+            False,
+            Outcome.HANDOFF,
+            HandoffKind.NO_ANSWER,
+            (IntentScore("a_vendas", "Vendas", 0.9, True),),
+            3,
+            1500,
+            clock.now(),
+        )
+    )
+    await login("marina")
+    res = await client.get("/reports/versions")
+    assert res.status_code == 200
+    [v1] = res.json()
+    assert set(v1) == {
+        "version",
+        "runs",
+        "resolutionRate",
+        "handoffs",
+        "p50LatencyMs",
+        "p95LatencyMs",
+        "failures",
+        "costBrl",
+        "costPerRun",
+        "enough",
+        "resolutionChange",
+    }
+    assert (v1["version"], v1["runs"], v1["enough"], v1["resolutionChange"]) == (1, 1, False, None)
+    assert v1["handoffs"] == [{"reason": "no_answer", "count": 1}]
+    await login("carlos")
+    assert (await client.get("/reports/versions")).status_code == 403
+
+
+async def test_avisos_no_formato_do_front(
+    client: httpx.AsyncClient, login: Login, ai_store: AiStore, clock: FixedClock
+) -> None:
+    ai_store.budgets["c_aurora"] = Budget("c_aurora", Decimal("1"), OnLimit.ALERT)
+    ai_store.usage.append(
+        LlmUsage(
+            "lu_gasto",
+            "c_aurora",
+            Stage.SPECIALISTS,
+            ProviderId.ANTHROPIC,
+            "claude-haiku-5-5",
+            600,
+            80,
+            500,
+            False,
+            Decimal("1.50"),
+            catalog.PRICE_VERSION,
+            Decimal("5.5"),
+            clock.now(),
+        )
+    )
+    await login("admin")
+    res = await client.get("/reports/alerts")
+    assert res.status_code == 200
+    [alert] = res.json()
+    assert alert == {
+        "code": "budget_reached",
+        "severity": "critical",
+        "id": "budget_reached:2026-12",
+        "count": None,
+        "total": None,
+        "p95LatencyMs": None,
+        "version": None,
+        "previousVersion": None,
+        "changePts": None,
+        "spentBrl": 1.5,
+        "limitBrl": 1.0,
+        "projectedBrl": 46.5,
+        "onLimit": "alert",
+    }
+    await login("marina")
+    assert (await client.get("/reports/alerts")).json() == []
+    await login("carlos")
+    assert (await client.get("/reports/alerts")).status_code == 403

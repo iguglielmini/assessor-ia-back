@@ -16,9 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from assessoria.config import Settings
 from assessoria.modules.agents.adapters.outbound.persistence.sqlalchemy import SqlAgentsUnitOfWork
-from assessoria.modules.agents.domain.models import AgentRun, IntentScore, Outcome
+from assessoria.modules.agents.domain.models import AgentRun, HandoffKind, IntentScore, Outcome
 from assessoria.modules.ai.adapters.outbound.persistence.sqlalchemy import SqlAiUnitOfWork
-from assessoria.modules.ai.domain.models import LlmUsage, ProviderId
+from assessoria.modules.ai.domain.models import Budget, LlmUsage, OnLimit, ProviderId
 from assessoria.modules.conversations.adapters.outbound.persistence.sqlalchemy import SqlConversationUnitOfWork
 from assessoria.modules.conversations.domain.models import Author, Handoff, HandoffOrigin, HandoffReason, Message
 from assessoria.modules.identity.adapters.outbound.persistence.sqlalchemy import SqlUnitOfWork
@@ -212,3 +212,96 @@ async def test_raio_x_de_uma_conversa(sessions: async_sessionmaker[AsyncSession]
     # Conversa sem resposta ligada; conversa de outra empresa.
     assert await reader.conversation_runs("c_aurora", "c_rafael") == []
     assert await reader.conversation_runs("c_outra", "c_joao") is None
+
+
+async def test_numeros_de_cada_versao_no_banco(sessions: async_sessionmaker[AsyncSession]) -> None:
+    async with SqlAgentsUnitOfWork(sessions) as agents:
+        for latency in (100, 200, 300, 400):
+            await agents.runs.add(_run("c_joao", latency, version=1))
+        await agents.runs.add(
+            _run("c_joao", 500, version=1, outcome=Outcome.HANDOFF, handoff=HandoffKind.NO_ANSWER, error="timeout")
+        )
+        await agents.runs.add(_run("c_joao", 600, version=2))
+        await agents.runs.add(_run(None, 700, version=2, is_test=True))  # simulador
+        await agents.runs.add(_run("c_joao", 800, version=None))  # nada no ar
+        await agents.commit()
+    async with SqlAiUnitOfWork(sessions, CIPHER) as ai:
+        await ai.usage.add(
+            LlmUsage(
+                "lu_v",
+                "c_aurora",
+                Stage.SPECIALISTS,
+                ProviderId.ANTHROPIC,
+                "claude-haiku-5-5",
+                500,
+                100,
+                400,
+                False,
+                Decimal("0.03"),
+                "2026-12-01",
+                Decimal("5.5"),
+                NOW,
+                run_id="r_600",
+            )
+        )
+        await ai.commit()
+
+    reader = SqlReportsReader(sessions, lambda: SqlConversationUnitOfWork(sessions, CIPHER, INDEX))
+    facts = {f.version: f for f in await reader.version_facts("c_aurora")}
+    assert set(facts) == {1, 2}
+    v1, v2 = facts[1], facts[2]
+    assert (v1.runs, v1.handoffs, v1.failures) == (5, 1, 1)
+    # Posto mais próximo, igual ao cálculo do serviço.
+    assert (v1.p50_latency_ms, v1.p95_latency_ms) == (300, 500)
+    assert v1.handoff_reasons == {"no_answer": 1} and v1.cost_brl == Decimal(0)
+    assert (v2.runs, v2.cost_brl) == (1, Decimal("0.03"))
+    assert await reader.version_facts("c_outra") == []
+
+
+async def test_leitor_dos_avisos(sessions: async_sessionmaker[AsyncSession]) -> None:
+    async with SqlAgentsUnitOfWork(sessions) as agents:
+        for latency in (1000, 2000, 3000):
+            await agents.runs.add(_run("c_joao", latency, created_at=NOW))
+        await agents.runs.add(_run("c_joao", 9000, created_at=NOW, error="timeout"))
+        await agents.runs.add(_run(None, 50000, created_at=NOW, is_test=True))  # simulador
+        await agents.runs.add(_run("c_joao", 70000, created_at=NOW - timedelta(hours=3)))  # fora da janela
+        await agents.commit()
+    async with SqlAiUnitOfWork(sessions, CIPHER) as ai:
+        await ai.budgets.save(Budget("c_aurora", Decimal("20"), OnLimit.DOWNGRADE))
+        rows = (
+            ("lu_a", NOW, False, None, "0.50"),
+            ("lu_b", NOW, True, None, "0.25"),
+            ("lu_c", NOW, False, "timeout", "9"),  # falhou: não conta como gasto
+            ("lu_d", NOW - timedelta(days=3), False, None, "1"),  # no mês, mas fora dos dias recentes
+        )
+        for id_, at, fallback, error, cost in rows:
+            await ai.usage.add(
+                LlmUsage(
+                    id_,
+                    "c_aurora",
+                    Stage.SPECIALISTS,
+                    ProviderId.ANTHROPIC,
+                    "claude-haiku-5-5",
+                    100,
+                    10,
+                    300,
+                    fallback,
+                    Decimal(cost),
+                    "2026-12-01",
+                    Decimal("5.5"),
+                    at,
+                    error=error,
+                )
+            )
+        await ai.commit()
+
+    reader = SqlReportsReader(sessions, lambda: SqlConversationUnitOfWork(sessions, CIPHER, INDEX))
+    recent = await reader.recent_activity("c_aurora", NOW - timedelta(hours=1))
+    assert (recent.runs, recent.failures, recent.p95_latency_ms) == (4, 1, 9000)
+    assert (recent.calls, recent.fallback_calls) == (3, 1)
+
+    budget = await reader.budget("c_aurora", NOW - timedelta(days=10), NOW - timedelta(days=1))
+    assert (budget.monthly_limit, budget.on_limit) == (Decimal("20.00"), "downgrade")
+    assert (budget.month_spent, budget.recent_spent) == (Decimal("1.75"), Decimal("0.75"))
+    empty = await reader.budget("c_outra", NOW - timedelta(days=10), NOW)
+    assert (empty.monthly_limit, empty.on_limit, empty.month_spent) == (None, "alert", Decimal(0))
