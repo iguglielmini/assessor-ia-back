@@ -184,11 +184,12 @@ async def test_nota_longa_e_recusada(container: Container, store: MemoryStore) -
     assert err.value.code == "note_too_long"
 
 
-async def test_regra_de_encaminhamento_nao_e_motivo_manual(container: Container, store: MemoryStore) -> None:
+@pytest.mark.parametrize("reason", [HandoffReason.RULE, HandoffReason.SECURITY])
+async def test_motivos_do_atendimento_automatico_nao_sao_manuais(
+    container: Container, store: MemoryStore, reason: HandoffReason
+) -> None:
     with pytest.raises(InvalidInput) as err:
-        await container.inbox.handoff(
-            actor(store, "u_marina"), "c_joao", HandoffRequest(HandoffReason.RULE, "queue", False)
-        )
+        await container.inbox.handoff(actor(store, "u_marina"), "c_joao", HandoffRequest(reason, "queue", False))
     assert err.value.code == "invalid_reason"
 
 

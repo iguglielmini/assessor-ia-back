@@ -341,6 +341,8 @@ async def test_no_grafo_a_regra_nao_chama_assistente_e_vira_transbordo_na_conver
     reply = await runtime.reply(AgentInput("c_aurora", "c_1", (), "Vou acionar o Procon amanhã", EMPTY_STATE))
     assert reply.handoff_reason is HandoffReason.RULE
     assert reply.handoff_note == f"Regra de encaminhamento: {RULES[0]}"
+    # A resposta aponta para o atendimento gravado, para o raio-x da conversa (decisão 0023).
+    assert reply.run_id == env.store.runs[-1].id and env.store.runs[-1].conversation_id == "c_1"
 
 
 async def test_salvar_sem_a_lista_mantem_as_regras_salvas() -> None:

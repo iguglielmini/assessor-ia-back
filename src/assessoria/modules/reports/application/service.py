@@ -14,17 +14,18 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from enum import StrEnum
 from statistics import median
 from zoneinfo import ZoneInfo
 
 from assessoria.modules.identity.domain.models import Actor
-from assessoria.shared.domain.errors import Forbidden
+from assessoria.shared.domain.errors import Forbidden, NotFound
 from assessoria.shared.domain.permissions import Permission
 from assessoria.shared.domain.ports import Clock
 from assessoria.shared.domain.privacy import PiiRedactor
 
-from .ports import ConversationFact, HandoffFact, Question, ReportsReader, RunFact
+from .ports import CallFact, ConversationFact, HandoffFact, IntentFact, Question, ReportsReader, RunFact
 
 #: Mesma ordem dos motivos no front (`handoffReasonSchema`).
 REASONS = ("no_answer", "customer_requested", "complaint", "system_action", "negotiation", "rule", "other")
@@ -120,6 +121,169 @@ class Overview:
 
 
 @dataclass(frozen=True, slots=True)
+class CitedDocument:
+    id: str
+    #: None quando o documento foi apagado da base depois do atendimento.
+    title: str | None
+    base: str | None
+    base_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RunInsight:
+    """O raio-x de uma resposta do bot: por que foi assim, quanto custou e quanto demorou.
+    Só metadados (decisão 0023): nada do texto do cliente nem dos documentos."""
+
+    id: str
+    created_at: datetime
+    version: int | None
+    outcome: str
+    handoff: str | None
+    intents: tuple[IntentFact, ...]
+    latency_ms: int
+    error: str | None
+    documents: tuple[CitedDocument, ...]
+    calls: tuple[CallFact, ...]
+
+    @property
+    def cost_brl(self) -> Decimal:
+        return sum((c.cost_brl for c in self.calls), Decimal(0))
+
+    @property
+    def tokens(self) -> int:
+        return sum(c.input_tokens + c.output_tokens for c in self.calls)
+
+
+# ---------- qualidade por assistente, na tela de Agentes (fase 2 da observabilidade) ----------
+
+#: Abaixo disso a taxa de resolução de um assistente ainda não diz muita coisa; a tela avisa.
+MIN_RUNS = 10
+
+
+@dataclass(frozen=True, slots=True)
+class HandoffCount:
+    reason: str
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
+class AgentQuality:
+    id: str
+    name: str
+    #: Está ativo na versão no ar. False: saiu ou foi desativado, mas atendeu no período.
+    live: bool
+    runs: int
+    previous_runs: int
+    conversations: int
+    #: Respondeu sem passar para a equipe (inclui pedir um detalhe ao cliente), 0 a 1.
+    resolution_rate: float
+    previous_resolution_rate: float | None
+    handoffs: tuple[HandoffCount, ...]
+    p50_latency_ms: int
+    p95_latency_ms: int
+    failures: int
+    cost_brl: Decimal
+    cost_per_run: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class ReceptionQuality:
+    """O que a Recepção resolveu sozinha (sem chamar assistente) e o custo das etapas em comum."""
+
+    runs: int
+    greeted: int
+    handoffs: tuple[HandoffCount, ...]
+    #: Recepção, preparo da busca, junta e revisão de todos os atendimentos.
+    cost_brl: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class AgentsQuality:
+    period: Period
+    generated_at: datetime
+    version: int
+    runs: int
+    cost_brl: Decimal
+    agents: list[AgentQuality]
+    reception: ReceptionQuality
+    min_runs: int = MIN_RUNS
+
+
+#: Abaixo disso a comparação entre versões é ruído; a tela diz "ainda é cedo".
+MIN_VERSION_RUNS = 20
+
+
+@dataclass(frozen=True, slots=True)
+class VersionQuality:
+    """Como uma versão publicada se saiu enquanto esteve no ar."""
+
+    version: int
+    runs: int
+    resolution_rate: float
+    handoffs: tuple[HandoffCount, ...]
+    p50_latency_ms: int
+    p95_latency_ms: int
+    failures: int
+    cost_brl: Decimal
+    cost_per_run: Decimal
+    #: Tem atendimentos suficientes para comparar.
+    enough: bool
+    #: Pontos percentuais de resolução em relação à versão anterior que atendeu. None se uma das
+    #: duas não tem atendimentos suficientes.
+    resolution_change: float | None
+
+
+# ---------- avisos (fase 2 da observabilidade) ----------
+
+#: Janela dos avisos de "agora": falhas, modelo reserva e demora.
+ALERT_WINDOW = timedelta(hours=1)
+#: Falhas: pelo menos tantas e esta parte dos atendimentos da última hora.
+FAILURES_MIN, FAILURES_SHARE = 3, 0.2
+#: Modelo reserva: esta parte das chamadas da última hora, com um mínimo de chamadas.
+FALLBACK_MIN_CALLS, FALLBACK_SHARE = 10, 0.3
+#: Demora: os mais lentos (p95) da última hora acima disto, com um mínimo de atendimentos.
+SLOW_MIN_RUNS, SLOW_P95_MS = 10, 15_000
+#: Encaminhamentos: a versão no ar resolve sozinha pelo menos tantos pontos a menos que a anterior.
+HANDOFFS_UP_PTS = 10.0
+#: Tentativas de prompt injection: quanto tempo o aviso fica na tela depois da última.
+INJECTION_WINDOW = timedelta(hours=24)
+#: Orçamento: aviso a partir desta parte do limite (ou se a previsão do mês passar do limite).
+BUDGET_WARN_SHARE = Decimal("0.8")
+
+
+class AlertCode(StrEnum):
+    #: Tentativas de manipular o bot barradas nas últimas 24 h (decisão 0025).
+    INJECTION = "injection"
+    FAILURES = "failures"
+    FALLBACK = "fallback"
+    SLOW = "slow"
+    HANDOFFS_UP = "handoffs_up"
+    BUDGET_NEAR = "budget_near"
+    BUDGET_REACHED = "budget_reached"
+
+
+@dataclass(frozen=True, slots=True)
+class Alert:
+    """Algo fora do normal. Só números; o texto é da tela."""
+
+    code: AlertCode
+    #: "critical": precisa de ação já; "warning": vale olhar.
+    severity: str
+    #: Estável enquanto for o mesmo problema: a tela usa para lembrar que a pessoa dispensou o aviso.
+    id: str
+    count: int | None = None
+    total: int | None = None
+    p95_latency_ms: int | None = None
+    version: int | None = None
+    previous_version: int | None = None
+    change_pts: float | None = None
+    spent_brl: Decimal | None = None
+    limit_brl: Decimal | None = None
+    projected_brl: Decimal | None = None
+    on_limit: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Live:
     in_queue: int
     in_progress: int
@@ -169,6 +333,222 @@ class ReportsService:
             longest_wait_sec=round(max(waits, default=0)),
             updated_at=now,
         )
+
+    async def conversation_runs(self, actor: Actor, conversation_id: str) -> list[RunInsight]:
+        """Raio-x das respostas do bot numa conversa. Só para quem edita os agentes (`agents:manage`):
+        o atendente vê a conversa, não o funcionamento por dentro."""
+        if Permission.AGENTS_MANAGE not in actor.permissions:
+            raise Forbidden()
+        runs = await self._reader.conversation_runs(actor.company.id, conversation_id)
+        if runs is None:
+            raise NotFound("Conversa não encontrada.", code="conversation_not_found")
+        refs = await self._reader.documents(sorted({d for r in runs for d in r.cited_documents}))
+        return [
+            RunInsight(
+                id=r.id,
+                created_at=r.created_at,
+                version=r.version,
+                outcome=r.outcome,
+                handoff=r.handoff,
+                intents=r.intents,
+                latency_ms=r.latency_ms,
+                error=r.error,
+                documents=tuple(
+                    CitedDocument(d, refs[d].title, refs[d].base_name, refs[d].base_id)
+                    if d in refs
+                    else CitedDocument(d, None, None, None)
+                    for d in r.cited_documents
+                ),
+                calls=r.calls,
+            )
+            for r in runs
+        ]
+
+    async def agents_quality(self, actor: Actor, period: Period) -> AgentsQuality:
+        """Como cada assistente está indo no período, para quem edita os agentes (`agents:manage`)."""
+        if Permission.AGENTS_MANAGE not in actor.permissions:
+            raise Forbidden()
+        company = actor.company.id
+        now = self._clock.now()
+        window = _window(period, now, ZoneInfo(actor.company.timezone))
+        runs = await self._reader.runs(company, window.previous_start, window.end)
+        current = [r for r in runs if r.created_at >= window.start]
+        before = [r for r in runs if r.created_at < window.start]
+        costs = await self._reader.cost_by_agent(company, window.start, window.end)
+        version, published = await self._reader.published_agents(company)
+
+        names = {a.id: a.name for a in published}
+        for r in current:
+            for agent_id, name in zip(r.agents, r.agent_names, strict=False):
+                names.setdefault(agent_id, name)
+        live = {a.id for a in published}
+
+        agents = []
+        for agent_id, name in names.items():
+            mine = [r for r in current if agent_id in r.agents]
+            earlier = [r for r in before if agent_id in r.agents]
+            cost = costs.get(agent_id, Decimal(0))
+            latencies = [r.latency_ms for r in mine]
+            agents.append(
+                AgentQuality(
+                    id=agent_id,
+                    name=name,
+                    live=agent_id in live,
+                    runs=len(mine),
+                    previous_runs=len(earlier),
+                    conversations=len({r.conversation_id for r in mine if r.conversation_id}),
+                    resolution_rate=_resolved(mine),
+                    previous_resolution_rate=_resolved(earlier) if earlier else None,
+                    handoffs=_handoffs(mine),
+                    p50_latency_ms=percentile(latencies, 50),
+                    p95_latency_ms=percentile(latencies, 95),
+                    failures=sum(r.failed for r in mine),
+                    cost_brl=cost,
+                    cost_per_run=(cost / len(mine)).quantize(Decimal("0.000001")) if mine else Decimal(0),
+                )
+            )
+        # No ar primeiro, depois quem mais atendeu.
+        agents.sort(key=lambda a: (not a.live, -a.runs, a.name))
+        alone = [r for r in current if not r.agents]
+        return AgentsQuality(
+            period=period,
+            generated_at=now,
+            version=version,
+            runs=len(current),
+            cost_brl=sum(costs.values(), Decimal(0)),
+            agents=agents,
+            reception=ReceptionQuality(
+                runs=len(alone),
+                greeted=sum(1 for r in alone if r.outcome == "greeted"),
+                handoffs=_handoffs(alone),
+                cost_brl=costs.get(None, Decimal(0)),
+            ),
+        )
+
+    async def versions_quality(self, actor: Actor) -> list[VersionQuality]:
+        """Números de cada versão publicada, da mais nova para a mais antiga (`agents:manage`).
+        Só as versões que já atenderam aparecem."""
+        if Permission.AGENTS_MANAGE not in actor.permissions:
+            raise Forbidden()
+        facts = sorted(await self._reader.version_facts(actor.company.id), key=lambda f: f.version)
+        result: list[VersionQuality] = []
+        previous: VersionQuality | None = None
+        for f in facts:
+            rate = round((f.runs - f.handoffs) / f.runs, 4) if f.runs else 0.0
+            enough = f.runs >= MIN_VERSION_RUNS
+            current = VersionQuality(
+                version=f.version,
+                runs=f.runs,
+                resolution_rate=rate,
+                handoffs=tuple(
+                    HandoffCount(reason, n)
+                    for reason, n in sorted(f.handoff_reasons.items(), key=lambda kv: (-kv[1], kv[0]))
+                ),
+                p50_latency_ms=f.p50_latency_ms,
+                p95_latency_ms=f.p95_latency_ms,
+                failures=f.failures,
+                cost_brl=f.cost_brl,
+                cost_per_run=(f.cost_brl / f.runs).quantize(Decimal("0.000001")) if f.runs else Decimal(0),
+                enough=enough,
+                resolution_change=(
+                    round((rate - previous.resolution_rate) * 100, 1)
+                    if enough and previous is not None and previous.enough
+                    else None
+                ),
+            )
+            result.append(current)
+            previous = current
+        return result[::-1]
+
+    async def alerts(self, actor: Actor) -> list[Alert]:
+        """Avisos do momento. Quem edita os agentes vê os de funcionamento; quem vê o uso de IA vê
+        os de orçamento. Os mais graves primeiro."""
+        agents = Permission.AGENTS_MANAGE in actor.permissions
+        usage = Permission.USAGE_VIEW in actor.permissions
+        if not (agents or usage):
+            raise Forbidden()
+        company = actor.company.id
+        now = self._clock.now()
+        found: list[Alert] = []
+        hour = now.strftime("%Y-%m-%dT%H")
+
+        if agents:
+            attempts, latest_attempt = await self._reader.blocked_attempts(company, now - INJECTION_WINDOW)
+            if attempts:
+                # O id muda a cada tentativa nova: quem dispensou o aviso é avisado de novo.
+                found.append(Alert(AlertCode.INJECTION, "warning", f"injection:{latest_attempt}", attempts))
+            recent = await self._reader.recent_activity(company, now - ALERT_WINDOW)
+            if recent.failures >= FAILURES_MIN and recent.failures / recent.runs >= FAILURES_SHARE:
+                found.append(Alert(AlertCode.FAILURES, "critical", f"failures:{hour}", recent.failures, recent.runs))
+            if recent.calls >= FALLBACK_MIN_CALLS and recent.fallback_calls / recent.calls >= FALLBACK_SHARE:
+                found.append(
+                    Alert(AlertCode.FALLBACK, "warning", f"fallback:{hour}", recent.fallback_calls, recent.calls)
+                )
+            if recent.runs >= SLOW_MIN_RUNS and recent.p95_latency_ms >= SLOW_P95_MS:
+                found.append(
+                    Alert(
+                        AlertCode.SLOW,
+                        "warning",
+                        f"slow:{hour}",
+                        total=recent.runs,
+                        p95_latency_ms=recent.p95_latency_ms,
+                    )
+                )
+            versions = await self.versions_quality(actor)
+            latest, _ = await self._reader.published_agents(company)
+            if len(versions) >= 2 and versions[0].version == latest:
+                current, before = versions[0], versions[1]
+                change = current.resolution_change
+                if change is not None and change <= -HANDOFFS_UP_PTS:
+                    found.append(
+                        Alert(
+                            AlertCode.HANDOFFS_UP,
+                            "warning",
+                            f"handoffs_up:{current.version}",
+                            total=current.runs,
+                            version=current.version,
+                            previous_version=before.version,
+                            change_pts=change,
+                        )
+                    )
+
+        if usage:
+            found += await self._budget_alerts(actor, now)
+        return sorted(found, key=lambda a: a.severity != "critical")
+
+    async def _budget_alerts(self, actor: Actor, now: datetime) -> list[Alert]:
+        tz = ZoneInfo(actor.company.timezone)
+        today = now.astimezone(tz).date()
+        month_first = today.replace(day=1)
+
+        def at(day: date) -> datetime:
+            return datetime(day.year, day.month, day.day, tzinfo=tz)
+
+        recent_first = max(month_first, today - timedelta(days=6))
+        fact = await self._reader.budget(actor.company.id, at(month_first), at(recent_first))
+        if fact.monthly_limit is None or fact.monthly_limit <= 0:
+            return []
+        # A mesma previsão da tela de IA: o ritmo dos últimos dias até o fim do mês.
+        days_in_month = ((month_first + timedelta(days=32)).replace(day=1) - month_first).days
+        days_in_window = (today - recent_first).days + 1
+        projected = fact.month_spent + fact.recent_spent / days_in_window * (days_in_month - today.day)
+        if fact.month_spent >= fact.monthly_limit:
+            code, severity = AlertCode.BUDGET_REACHED, "critical"
+        elif fact.month_spent >= fact.monthly_limit * BUDGET_WARN_SHARE or projected > fact.monthly_limit:
+            code, severity = AlertCode.BUDGET_NEAR, "warning"
+        else:
+            return []
+        return [
+            Alert(
+                code,
+                severity,
+                f"{code}:{month_first:%Y-%m}",
+                spent_brl=fact.month_spent,
+                limit_brl=fact.monthly_limit,
+                projected_brl=projected.quantize(Decimal("0.01")),
+                on_limit=fact.on_limit,
+            )
+        ]
 
     async def overview(self, actor: Actor, period: Period) -> Overview:
         _require(actor)
@@ -299,6 +679,18 @@ def _timeline(window: _Window, conversations: Sequence[ConversationFact]) -> lis
         handed = sum(1 for c in inside if c.handed_off)
         points.append(TimelinePoint(label, len(inside) - handed, handed))
     return points
+
+
+def _resolved(runs: Sequence[RunFact]) -> float:
+    """Parte dos atendimentos que não passaram para a equipe."""
+    if not runs:
+        return 0.0
+    return round(sum(1 for r in runs if r.outcome != "handoff") / len(runs), 4)
+
+
+def _handoffs(runs: Sequence[RunFact]) -> tuple[HandoffCount, ...]:
+    counts = Counter(r.handoff for r in runs if r.outcome == "handoff" and r.handoff)
+    return tuple(HandoffCount(reason, n) for reason, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
 def _resolution(conversations: Sequence[ConversationFact]) -> float:

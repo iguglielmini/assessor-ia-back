@@ -91,6 +91,9 @@ class MessageRow(Base):
     media_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     #: Duração do áudio, em segundos (decisão 0018). O áudio em si nunca é guardado.
     media_duration: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: Resposta do bot: o atendimento que a produziu (`agent_runs.id`, decisão 0023). Sem chave
+    #: estrangeira: o atendimento é do módulo de agentes.
+    run_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
 
 class HandoffRow(Base):

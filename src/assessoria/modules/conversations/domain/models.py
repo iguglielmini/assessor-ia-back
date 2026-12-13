@@ -45,6 +45,9 @@ class HandoffReason(StrEnum):
     NEGOTIATION = "negotiation"
     #: Regra de encaminhamento da Recepção (`handoffRules.alwaysHuman`). Só o atendimento automático usa.
     RULE = "rule"
+    #: Tentativa de manipular o bot ou resposta barrada por vazar as instruções (decisão 0025). Só o
+    #: atendimento automático usa.
+    SECURITY = "security"
     OTHER = "other"
 
 
@@ -56,6 +59,7 @@ HANDOFF_REASON_LABELS: dict[HandoffReason, str] = {
     HandoffReason.SYSTEM_ACTION: "Precisa de ação no sistema",
     HandoffReason.NEGOTIATION: "Negociação ou exceção",
     HandoffReason.RULE: "Regra de encaminhamento",
+    HandoffReason.SECURITY: "Tentativa de manipulação",
     HandoffReason.OTHER: "Outro",
 }
 
@@ -199,6 +203,8 @@ class Message:
     #: Mensagem que era um arquivo do cliente. Imagem, vídeo e documento: o texto é o marcador fixo
     #: (`MEDIA_MARKERS`). Áudio: o texto é a transcrição, ou um marcador de `AUDIO_MARKERS`.
     media: Media | None = None
+    #: Resposta do bot: o atendimento (`agent_runs.id`) que a produziu, para o raio-x (decisão 0023).
+    run_id: str | None = None
 
     @property
     def transcribed(self) -> bool:

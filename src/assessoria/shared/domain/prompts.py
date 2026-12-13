@@ -73,6 +73,19 @@ class PromptRegistry:
             return request
         return replace(request, prompt=f"{name}@{self.version(name)}")
 
+    def systems(self, *names: str) -> list[str]:
+        """O texto de sistema das renderizações de referência dos moldes (a parte fixa das instruções).
+        Serve para reconhecer uma resposta que copiou as instruções (decisão 0025)."""
+        texts: list[str] = []
+        for name in names:
+            self._rendering.add(name)
+            try:
+                rendered = self._renders[name]()
+            finally:
+                self._rendering.discard(name)
+            texts += [r.system for r in ([rendered] if isinstance(rendered, LlmRequest) else rendered)]
+        return texts
+
     def all(self) -> dict[str, str]:
         """Todas as versões, em ordem de nome (o conteúdo do `prompts.lock`)."""
         return {name: self.version(name) for name in sorted(self._renders)}

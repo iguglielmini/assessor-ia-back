@@ -31,6 +31,9 @@ explica a mudança. Assim dá para entender o histórico.
 | [0020](0020-limite-de-tentativas-de-login.md) | Limite de tentativas de login por e-mail e por IP, no Postgres | Aceita |
 | [0021](0021-busca-hibrida-com-termos-em-hmac.md) | Busca híbrida: vetor e palavra-chave com termos em HMAC, juntos por RRF | Aceita |
 | [0022](0022-versao-dos-moldes-e-das-publicacoes.md) | Versão dos moldes de prompt e das publicações dos agentes | Aceita |
+| [0023](0023-raio-x-do-atendimento.md) | Raio-x do atendimento na conversa | Aceita |
+| [0024](0024-qualidade-e-avisos.md) | Qualidade por assistente, números por versão e avisos | Aceita |
+| [0025](0025-protecao-contra-prompt-injection.md) | Proteção contra prompt injection | Aceita |
 
 ## Modelo para uma decisão nova
 

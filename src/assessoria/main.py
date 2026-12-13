@@ -41,7 +41,7 @@ def create_app(container: Container | None = None, settings: Settings | None = N
         await app_container.close()
 
     app = FastAPI(
-        title="AssessorIA API",
+        title="Assessor IA API",
         version="0.1.0",
         lifespan=lifespan,
         # Documentação interativa só fora de produção.

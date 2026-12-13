@@ -63,14 +63,22 @@ from assessoria.modules.knowledge.domain.models import (
     ProcessingStage,
 )
 from assessoria.modules.reports.application.ports import (
+    BLOCKED_HANDOFFS,
+    BudgetFact,
+    CallFact,
     ConversationFact,
     DocumentRef,
     HandoffFact,
+    IntentFact,
     OpenConversation,
     PublishedAgent,
     Question,
+    RecentActivity,
+    RunDetail,
     RunFact,
+    VersionFact,
 )
+from assessoria.modules.reports.application.service import percentile
 from assessoria.shared.domain.errors import Conflict
 from assessoria.shared.domain.llm import (
     AudioClip,
@@ -1296,6 +1304,9 @@ class MemoryReportsReader:
                 r.error is not None,
                 tuple(i.agent_id for i in r.intents if i.selected),
                 r.cited_documents,
+                r.outcome.value,
+                r.handoff.value if r.handoff else None,
+                tuple(i.agent_name for i in r.intents if i.selected),
             )
             for r in self._agents.runs
             if r.company_id == company_id and not r.is_test and start <= r.created_at < end
@@ -1317,7 +1328,120 @@ class MemoryReportsReader:
 
     async def documents(self, ids: Sequence[str]) -> dict[str, DocumentRef]:
         docs, bases = self._knowledge.documents, self._knowledge.bases
-        return {i: DocumentRef(docs[i].title, bases[docs[i].base_id].name) for i in ids if i in docs}
+        return {i: DocumentRef(docs[i].title, bases[docs[i].base_id].name, docs[i].base_id) for i in ids if i in docs}
+
+    async def cost_by_agent(self, company_id: str, start: datetime, end: datetime) -> dict[str | None, Decimal]:
+        real = {r.id for r in self._agents.runs if not r.is_test}
+        totals: dict[str | None, Decimal] = {}
+        for u in self._ai.usage:
+            if u.company_id == company_id and u.run_id in real and start <= u.created_at < end:
+                totals[u.agent_id] = totals.get(u.agent_id, Decimal(0)) + u.cost_brl
+        return totals
+
+    async def recent_activity(self, company_id: str, since: datetime) -> RecentActivity:
+        runs = [r for r in self._agents.runs if r.company_id == company_id and not r.is_test and r.created_at >= since]
+        calls = [u for u in self._ai.usage if u.company_id == company_id and u.created_at >= since]
+        return RecentActivity(
+            runs=len(runs),
+            failures=sum(1 for r in runs if r.error is not None),
+            p95_latency_ms=percentile([r.latency_ms for r in runs], 95),
+            calls=len(calls),
+            fallback_calls=sum(1 for u in calls if u.is_fallback),
+        )
+
+    async def blocked_attempts(self, company_id: str, since: datetime) -> tuple[int, str | None]:
+        mine = sorted(
+            (
+                r
+                for r in self._agents.runs
+                if r.company_id == company_id
+                and not r.is_test
+                and r.created_at >= since
+                and r.handoff is not None
+                and r.handoff.value in BLOCKED_HANDOFFS
+            ),
+            key=lambda r: r.created_at,
+        )
+        return len(mine), mine[-1].id if mine else None
+
+    async def budget(self, company_id: str, month_start: datetime, recent_start: datetime) -> BudgetFact:
+        budget = self._ai.budgets.get(company_id)
+        ok = [
+            u for u in self._ai.usage if u.company_id == company_id and u.error is None and u.created_at >= month_start
+        ]
+        return BudgetFact(
+            monthly_limit=budget.monthly_limit if budget else None,
+            on_limit=budget.on_limit.value if budget else "alert",
+            month_spent=sum((u.cost_brl for u in ok), Decimal(0)),
+            recent_spent=sum((u.cost_brl for u in ok if u.created_at >= recent_start), Decimal(0)),
+        )
+
+    async def version_facts(self, company_id: str) -> Sequence[VersionFact]:
+        runs = [r for r in self._agents.runs if r.company_id == company_id and not r.is_test and r.version]
+        facts = []
+        for version in sorted({r.version for r in runs if r.version}):
+            mine = [r for r in runs if r.version == version]
+            ids = {r.id for r in mine}
+            reasons: dict[str, int] = {}
+            for r in mine:
+                if r.outcome.value == "handoff" and r.handoff:
+                    reasons[r.handoff.value] = reasons.get(r.handoff.value, 0) + 1
+            latencies = [r.latency_ms for r in mine]
+            facts.append(
+                VersionFact(
+                    version=version,
+                    runs=len(mine),
+                    handoffs=sum(1 for r in mine if r.outcome.value == "handoff"),
+                    failures=sum(1 for r in mine if r.error is not None),
+                    p50_latency_ms=percentile(latencies, 50),
+                    p95_latency_ms=percentile(latencies, 95),
+                    cost_brl=sum((u.cost_brl for u in self._ai.usage if u.run_id in ids), Decimal(0)),
+                    handoff_reasons=reasons,
+                )
+            )
+        return facts
+
+    async def conversation_runs(self, company_id: str, conversation_id: str) -> Sequence[RunDetail] | None:
+        conversation = self._chats.conversations.get(conversation_id)
+        if conversation is None or conversation.company_id != company_id:
+            return None
+        ids = {m.run_id for m in self._chats.messages.values() if m.conversation_id == conversation_id and m.run_id}
+        runs = sorted(
+            (r for r in self._agents.runs if r.id in ids and r.company_id == company_id), key=lambda r: r.created_at
+        )
+        return [
+            RunDetail(
+                id=r.id,
+                created_at=r.created_at,
+                version=r.version,
+                outcome=r.outcome.value,
+                handoff=r.handoff.value if r.handoff else None,
+                intents=tuple(IntentFact(i.agent_id, i.agent_name, i.confidence, i.selected) for i in r.intents),
+                steps=r.steps,
+                latency_ms=r.latency_ms,
+                error=r.error,
+                cited_documents=r.cited_documents,
+                calls=tuple(
+                    CallFact(
+                        stage=u.stage.value,
+                        prompt=u.prompt,
+                        agent_id=u.agent_id,
+                        provider=u.provider.value,
+                        model_id=u.model_id,
+                        input_tokens=u.input_tokens,
+                        output_tokens=u.output_tokens,
+                        latency_ms=u.latency_ms,
+                        cost_brl=u.cost_brl,
+                        is_fallback=u.is_fallback,
+                        error=u.error,
+                        created_at=u.created_at,
+                    )
+                    for u in sorted(self._ai.usage, key=lambda u: u.created_at)
+                    if u.run_id == r.id
+                ),
+            )
+            for r in runs
+        ]
 
     async def unanswered(self, company_id: str, start: datetime, end: datetime) -> Sequence[Question]:
         questions = []

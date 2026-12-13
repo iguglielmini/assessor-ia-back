@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 import pytest
 
 from assessoria.modules.agents.adapters.outbound.langgraph_runtime import LangGraphOrchestrator
-from assessoria.modules.agents.application.playbook import ASK_PREFIX, Playbook, misses_in_a_row
+from assessoria.modules.agents.application.playbook import ASK_PREFIX, Playbook, is_pure_social, misses_in_a_row
 from assessoria.modules.agents.application.ports import Turn, TurnLine
 from assessoria.modules.agents.application.service import AgentsService, SimulatorVersion
 from assessoria.modules.agents.domain.models import (
@@ -328,3 +328,40 @@ async def test_resposta_do_atendimento_usa_a_versao_publicada(env: Env) -> None:
 
 def test_regras_de_transbordo_padrao() -> None:
     assert ENTREGAS.can_handoff and HandoffRules(True, True, 2, True) == AURORA_ROUTER.handoff_rules
+
+
+# ---------- cumprimento puro: sem busca nas bases ----------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Oi",
+        "Bom dia!",
+        "boa tarde, tudo bem?",
+        "Olá, como vai você?",
+        "e aí",
+        "Muito obrigada!!",
+        "valeu",
+        "Tchau, até mais",
+    ],
+)
+def test_cumprimento_puro(text: str) -> None:
+    assert is_pure_social(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "ok",
+        "sim",
+        "bom",  # sem nenhuma palavra de cumprimento
+        "Oi, quanto custa o tênis?",
+        "bom dia, meu pedido não chegou",
+        "obrigado mas ainda não resolveu",
+        "oi oi oi oi oi oi oi oi oi",  # comprido demais para ser só cumprimento
+    ],
+)
+def test_nao_e_cumprimento_puro(text: str) -> None:
+    assert not is_pure_social(text)

@@ -170,7 +170,7 @@ async def test_agente_nunca_recebe_dado_pessoal(container: Container, agent: Spy
 async def test_marcadores_sao_desfeitos_depois_da_resposta(clock: FixedClock) -> None:
     chats = ConversationStore()
     chats.chat_settings["c_aurora"] = ChatSettings("c_aurora", "Bidu", None, KEY, ())
-    scripted = ScriptedAgent(AgentReply("Confirmo o CPF [CPF_1], certo?", "Teste"))
+    scripted = ScriptedAgent(AgentReply("Confirmo o CPF [CPF_1], certo?", "Teste", run_id="r_1"))
     service = CustomerChatService(
         lambda: MemoryConversationUnitOfWork(chats),
         scripted,
@@ -183,6 +183,8 @@ async def test_marcadores_sao_desfeitos_depois_da_resposta(clock: FixedClock) ->
     created = await service.widget_message(KEY, token, f"meu cpf é {CPF}")
     assert scripted.inputs[0].text == "meu cpf é [CPF_1]"
     assert created[-1].text == f"Confirmo o CPF {CPF}, certo?"
+    # A resposta guarda o atendimento que a produziu; a mensagem do cliente, não.
+    assert created[-1].run_id == "r_1" and created[0].run_id is None
 
 
 async def test_logs_do_fluxo_nao_tem_o_conteudo(container: Container, caplog: pytest.LogCaptureFixture) -> None:
