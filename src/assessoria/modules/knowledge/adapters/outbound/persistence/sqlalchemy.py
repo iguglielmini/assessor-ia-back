@@ -121,6 +121,7 @@ def _document(r: DocumentRow) -> Document:
         chunks=r.chunks,
         error_message=r.error_message,
         pii_warning=r.pii_warning,
+        suspicious_chunks=r.suspicious_chunks,
     )
 
 
@@ -141,6 +142,7 @@ def _document_fields(d: Document) -> dict[str, object]:
         "chunks": d.chunks,
         "error_message": d.error_message,
         "pii_warning": d.pii_warning,
+        "suspicious_chunks": d.suspicious_chunks,
         "valid_from": d.valid_from,
         "valid_until": d.valid_until,
         "updated_at": d.updated_at,

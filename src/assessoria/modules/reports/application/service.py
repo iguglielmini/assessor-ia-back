@@ -254,6 +254,8 @@ BUDGET_WARN_SHARE = Decimal("0.8")
 class AlertCode(StrEnum):
     #: Tentativas de manipular o bot barradas nas últimas 24 h (decisão 0025).
     INJECTION = "injection"
+    #: Documentos da base com trechos que mandam no bot ou falam com a IA (decisão 0025).
+    SUSPICIOUS_DOCUMENTS = "suspicious_documents"
     FAILURES = "failures"
     FALLBACK = "fallback"
     SLOW = "slow"
@@ -477,6 +479,17 @@ class ReportsService:
             if attempts:
                 # O id muda a cada tentativa nova: quem dispensou o aviso é avisado de novo.
                 found.append(Alert(AlertCode.INJECTION, "warning", f"injection:{latest_attempt}", attempts))
+            documents, chunks, latest_document = await self._reader.suspicious_documents(company)
+            if documents:
+                found.append(
+                    Alert(
+                        AlertCode.SUSPICIOUS_DOCUMENTS,
+                        "warning",
+                        f"suspicious_documents:{latest_document}:{chunks}",
+                        count=documents,
+                        total=chunks,
+                    )
+                )
             recent = await self._reader.recent_activity(company, now - ALERT_WINDOW)
             if recent.failures >= FAILURES_MIN and recent.failures / recent.runs >= FAILURES_SHARE:
                 found.append(Alert(AlertCode.FAILURES, "critical", f"failures:{hour}", recent.failures, recent.runs))

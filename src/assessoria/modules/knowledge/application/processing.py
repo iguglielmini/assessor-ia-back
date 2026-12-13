@@ -16,6 +16,7 @@ import logging
 import re
 
 from assessoria.shared.domain.ids import new_id
+from assessoria.shared.domain.injection import detect_in_document
 from assessoria.shared.domain.llm import (
     CallContext,
     LanguageModel,
@@ -57,6 +58,10 @@ EMBEDDINGS_UNAVAILABLE = (
     "conectado na tela de IA e reprocesse."
 )
 FILE_MISSING = "O arquivo deste documento não foi encontrado. Envie de novo."
+ONLY_SUSPICIOUS = (
+    "Todo o texto deste documento parece instrução para o assistente, não informação para o cliente. "
+    "Revise o conteúdo e envie de novo."
+)
 
 
 def ocr_request(image: LlmImage) -> LlmRequest:
@@ -143,9 +148,20 @@ class DocumentProcessor:
             document, ProcessingStage.CHUNKING, pages=len(pages) if file_type is FileType.PDF else None
         )
         safe_text, pii_warning = self._protect(text)
-        pieces = split_text(safe_text)
+        # Trecho que manda no bot ou fala com a IA não vira busca (decisão 0025): fica de fora, e o
+        # documento sai marcado para a tela e o aviso do dashboard.
+        all_pieces = split_text(safe_text)
+        pieces = [p for p in all_pieces if detect_in_document(p) is None]
+        suspicious = len(all_pieces) - len(pieces)
+        if suspicious:
+            log.warning("documento %s: %d trechos com instrução para o assistente", document.id, suspicious)
+        if not pieces:
+            await self._fail(document.with_changes(suspicious_chunks=suspicious), ONLY_SUSPICIOUS)
+            return
 
-        document = await self._advance(document, ProcessingStage.EMBEDDING, pii_warning=pii_warning)
+        document = await self._advance(
+            document, ProcessingStage.EMBEDDING, pii_warning=pii_warning, suspicious_chunks=suspicious
+        )
         ctx = CallContext(document.company_id, Stage.EMBEDDINGS)
         try:
             embeddings = await self._model.embed(ctx, pieces)

@@ -21,7 +21,7 @@ from assessoria.modules.identity.domain.models import Actor
 from assessoria.modules.reports.application.service import Period, percentile
 from assessoria.shared.domain.errors import Forbidden, NotFound
 from assessoria.shared.domain.llm import Stage
-from tests.fakes import AgentsStore, AiStore, ConversationStore, FixedClock, MemoryStore
+from tests.fakes import AgentsStore, AiStore, ConversationStore, FixedClock, KnowledgeStore, MemoryStore
 
 CPF = "529.982.247-25"
 
@@ -475,3 +475,15 @@ async def test_aviso_de_tentativas_de_manipulacao(
     ]
     [alert] = await container.reports.alerts(actor(store))
     assert (alert.code, alert.severity, alert.count, alert.id) == ("injection", "warning", 2, "injection:r_leak")
+
+
+async def test_aviso_de_documentos_com_instrucao_escondida(
+    container: Container, store: MemoryStore, knowledge_store: KnowledgeStore
+) -> None:
+    docs = knowledge_store.documents
+    docs["d_precos"] = replace(docs["d_precos"], suspicious_chunks=2)
+    docs["d_frete"] = replace(docs["d_frete"], suspicious_chunks=1)
+    docs["d_inverno"] = replace(docs["d_inverno"], suspicious_chunks=5, active=False)  # inativo: não conta
+    [alert] = await container.reports.alerts(actor(store))
+    assert (alert.code, alert.count, alert.total) == ("suspicious_documents", 2, 3)
+    assert alert.id.startswith("suspicious_documents:d_")

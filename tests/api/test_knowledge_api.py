@@ -30,6 +30,7 @@ DOCUMENT = {
     "updatedAt",
     "updatedBy",
     "piiWarning",  # a mais: o zod do front ignora até usar
+    "suspiciousChunks",  # trechos fora da busca por parecerem instrução para a IA (decisão 0025)
 }
 
 

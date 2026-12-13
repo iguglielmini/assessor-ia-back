@@ -188,6 +188,11 @@ class ReportsReader(Protocol):
 
     async def budget(self, company_id: str, month_start: datetime, recent_start: datetime) -> BudgetFact: ...
 
+    async def suspicious_documents(self, company_id: str) -> tuple[int, int, str | None]:
+        """Documentos ativos com trechos deixados de fora por parecerem instrução para o assistente:
+        quantos documentos, quantos trechos e o id do mais recente."""
+        ...
+
     async def version_facts(self, company_id: str) -> Sequence[VersionFact]:
         """Números de cada versão publicada que já atendeu, somados no banco (o histórico pode ser grande)."""
         ...
