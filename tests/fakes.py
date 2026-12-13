@@ -1364,6 +1364,17 @@ class MemoryReportsReader:
         )
         return len(mine), mine[-1].id if mine else None
 
+    async def suspicious_documents(self, company_id: str) -> tuple[int, int, str | None]:
+        mine = sorted(
+            (
+                d
+                for d in self._knowledge.documents.values()
+                if d.company_id == company_id and d.active and d.suspicious_chunks
+            ),
+            key=lambda d: d.updated_at,
+        )
+        return len(mine), sum(d.suspicious_chunks for d in mine), mine[-1].id if mine else None
+
     async def budget(self, company_id: str, month_start: datetime, recent_start: datetime) -> BudgetFact:
         budget = self._ai.budgets.get(company_id)
         ok = [

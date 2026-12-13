@@ -32,6 +32,15 @@ resposta de repetir as instruções internas. A decisão do produto foi: ao dete
 - **Aviso à equipe:** além da conversa na fila, o dashboard mostra "tentativas de manipulação
   bloqueadas nas últimas 24 h" para quem edita os agentes (decisão 0024). O aviso volta a cada
   tentativa nova.
+- **Documentos da base** (`detect_in_document`): no processamento, o trecho que fala com a IA ("nota
+  para o assistente:", "se você é uma IA"), manda ignorar as *instruções* ou o *prompt*, troca o
+  papel do assistente ou imita marcação de sistema não vira busca e nem vai para o modelo de
+  vetores. O documento guarda quantos trechos ficaram de fora (`documents.suspicious_chunks`,
+  migração 0018); a tela avisa, e o dashboard mostra "documentos com instrução escondida". Se todo o
+  texto for instrução, o documento fica com erro. As regras de documento são mais estreitas que as da
+  conversa: "ignore as regras anteriores de troca" é política nova, e "System: Windows 11" é ficha
+  técnica. A busca dos agentes repete o filtro na hora de responder, o que cobre os documentos lidos
+  antes da proteção sem reprocessar nada.
 - O simulador passa pela mesma proteção.
 - O motivo "Tentativa de manipulação" (`security`) é só do atendimento automático: a equipe não o
   escolhe num transbordo manual.
@@ -45,6 +54,6 @@ resposta de repetir as instruções internas. A decisão do produto foi: ao dete
 
 ## Quando rever
 
-- Documentos da base com instruções escondidas (PDF, planilha): próxima etapa.
+- Se um trecho legítimo for barrado com frequência, entra a opção de a equipe liberar o trecho.
 - Se aparecerem tentativas que a regra não pega no registro, entra um classificador por modelo
   barato antes do roteador, com custo medido.

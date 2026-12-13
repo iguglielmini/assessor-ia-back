@@ -104,6 +104,8 @@ class Document:
     error_message: str | None = None
     #: O texto tinha dado pessoal (CPF e cartão são sempre redigidos; telefone e e-mail, não).
     pii_warning: bool = False
+    #: Trechos que pareciam instrução para o assistente e ficaram fora da busca (decisão 0025).
+    suspicious_chunks: int = 0
 
     def status(self, now: datetime) -> DocumentStatus:
         if not self.active:

@@ -64,6 +64,8 @@ class DocumentOut(CamelModel):
     updated_at: UtcDatetime
     updated_by: str
     pii_warning: bool
+    #: Trechos que pareciam instrução para o assistente e ficaram fora das respostas (decisão 0025).
+    suspicious_chunks: int
 
     @classmethod
     def of(cls, view: DocumentView) -> DocumentOut:
@@ -89,6 +91,7 @@ class DocumentOut(CamelModel):
             updated_at=d.updated_at,
             updated_by=d.updated_by,
             pii_warning=d.pii_warning,
+            suspicious_chunks=d.suspicious_chunks,
         )
 
 

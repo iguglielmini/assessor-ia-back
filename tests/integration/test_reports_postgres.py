@@ -320,3 +320,18 @@ async def test_tentativas_barradas_no_banco(sessions: async_sessionmaker[AsyncSe
     reader = SqlReportsReader(sessions, lambda: SqlConversationUnitOfWork(sessions, CIPHER, INDEX))
     assert await reader.blocked_attempts("c_aurora", NOW - timedelta(days=1)) == (2, "r_2")
     assert await reader.blocked_attempts("c_aurora", NOW + timedelta(minutes=1)) == (0, None)
+
+
+async def test_documentos_com_instrucao_escondida_no_banco(sessions: async_sessionmaker[AsyncSession]) -> None:
+    reader = SqlReportsReader(sessions, lambda: SqlConversationUnitOfWork(sessions, CIPHER, INDEX))
+    assert await reader.suspicious_documents("c_aurora") == (0, 0, None)
+    async with SqlKnowledgeUnitOfWork(sessions, CIPHER, INDEX) as uow:
+        for doc_id, chunks in (("d_precos", 2), ("d_frete", 1)):
+            document = await uow.documents.get(doc_id)
+            assert document is not None
+            await uow.documents.save(document.with_changes(suspicious_chunks=chunks))
+        await uow.commit()
+    count, chunks, latest = await reader.suspicious_documents("c_aurora")
+    assert (count, chunks) == (2, 3) and latest in {"d_precos", "d_frete"}
+    async with SqlKnowledgeUnitOfWork(sessions, CIPHER, INDEX) as uow:
+        assert (await uow.documents.get("d_precos")).suspicious_chunks == 2  # type: ignore[union-attr]

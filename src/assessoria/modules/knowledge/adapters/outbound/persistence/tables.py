@@ -51,6 +51,8 @@ class DocumentRow(Base):
     chunks: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_message: Mapped[str | None] = mapped_column(String(300), nullable=True)
     pii_warning: Mapped[bool] = mapped_column(Boolean)
+    #: Trechos deixados de fora por parecerem instrução para o assistente (decisão 0025).
+    suspicious_chunks: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     valid_from: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
     valid_until: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(UtcDateTime())

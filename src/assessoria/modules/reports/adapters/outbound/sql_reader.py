@@ -202,6 +202,19 @@ class SqlReportsReader:
             )
         return count, latest
 
+    async def suspicious_documents(self, company_id: str) -> tuple[int, int, str | None]:
+        where = (DocumentRow.company_id == company_id, DocumentRow.active.is_(True), DocumentRow.suspicious_chunks > 0)
+        async with self._sessions() as db:
+            documents, chunks = (
+                await db.execute(
+                    select(func.count(), func.coalesce(func.sum(DocumentRow.suspicious_chunks), 0)).where(*where)
+                )
+            ).one()
+            latest = await db.scalar(
+                select(DocumentRow.id).where(*where).order_by(DocumentRow.updated_at.desc()).limit(1)
+            )
+        return documents, int(chunks), latest
+
     async def budget(self, company_id: str, month_start: datetime, recent_start: datetime) -> BudgetFact:
         async with self._sessions() as db:
             row = await db.get(AiBudgetRow, company_id)
